@@ -22,6 +22,10 @@ NEXT=$(date -u -d "$DAY + 1 day" +%F)
 
 ROOT=${SNAPPER_ARCHIVE_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}
 MANIFEST=${TRADES_MANIFEST:-"$ROOT/TRADES-MANIFEST.tsv"}
+# DETACH needs ACCESS EXCLUSIVE on the parent. Without a bound, a long reader of
+# trades would queue the DETACH and every feed insert behind it. Give up fast
+# instead; the caller retries the day later.
+PURGE_LOCK_TIMEOUT=${PURGE_LOCK_TIMEOUT:-3s}
 LOCK_FILE=${TRADES_LOCK_FILE:-"$ROOT/.trades-archive.lock"}
 SCHEMA=${TRADES_SCHEMA:-public}
 DB_URL_FILE=${SNAPPER_ENV_FILE:-}
@@ -344,6 +348,7 @@ esac
 
 if ! "${PSQL[@]}" \
   -c "SET statement_timeout='$PURGE_STATEMENT_TIMEOUT'" \
+  -c "SET lock_timeout='$PURGE_LOCK_TIMEOUT'" \
   -c "SET TIME ZONE 'UTC'" \
   -c "
 DO \$\$
