@@ -31,6 +31,8 @@
 /ALERTS.pending
 /.polygon.lock
 /.trades-archive.lock
+/.trades-horizon-retries
+/.trades-horizon-retries.tmp
 /.partitions.lock
 # Runtime health stamp: the epoch of the last fully successful partition run.
 # It is how a run detects that the previous ones only ever skipped on a held

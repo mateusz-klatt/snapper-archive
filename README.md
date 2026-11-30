@@ -5,7 +5,7 @@ database and into the configured archive root, and the retention jobs that then
 remove it.
 
 **This repository versions the scripts, never the data.** The archive payload —
-tens of gigabytes of `.csv.zst` under `archive/` and `ticks/`, plus the
+tens of gigabytes of `.csv.zst` under `archive/`, `ticks/` and `trades/`, plus the
 `MANIFEST` ledgers — is deliberately excluded. Its integrity is guaranteed by
 the sha256 and row counts recorded in the manifests, which is a stronger
 guarantee than git could offer for files of that size, and versioning
@@ -39,6 +39,7 @@ That is the gap this closes.
 
     bin/                 the scripts (versioned)
     archive/, ticks/     exported payload (ignored)
+    trades/              daily trade exports (ignored)
     MANIFEST.tsv         ticks ledger, keyed by day (ignored)
     TRADES-MANIFEST.tsv  trades ledger, keyed by day (ignored)
     logs/                run logs (ignored)
@@ -62,12 +63,10 @@ the backward window — the same database that genuinely had eleven days of
 forward cover reported sixteen. The script computes headroom itself, as
 contiguous daily leaves starting at today, in UTC.
 
-**The backward buffer is per table, and zero for ticks.** Tick partitions key on
-receive time, so late data still lands on the current day and a backward leaf
-buys nothing; ticks is also the only table whose leaves this repository drops,
-so a backward leaf for an already-exported day could accept rows the manifest
-already calls done — wedging retention permanently. Candles and trades key on
-event time, nothing scheduled drops their leaves, and they get four days.
+**The backward buffer is per table.** Partition renewal looks back six days for
+ticks and 30 days for event-time trades and candles by default. It checks the
+tick and trade manifests before planning repairs because recreating an archived
+day could let late rows land in a partition whose export is already complete.
 
 **A nonzero exit is not an alert by itself.** Every script here redirects its own output to
 a monthly log on startup, so cron has nothing to mail and `MAILTO` would change
@@ -101,6 +100,51 @@ valid only because tick `id` is monotonic with arrival. Trades are sliced by
 executed in May can arrive in June and carry a high id. The trades exporter
 therefore uses an indexed range predicate, never a binary search. Copying the
 ticks approach onto trades would silently file late arrivals under the wrong day.
+
+## Daily trades retention
+
+`bin/retention-trades-horizon.sh` keeps a rolling 30-day horizon in
+`public.trades`. It reads `pg_inherits` for attached daily leaves named
+`trades_dYYYYMMDD` (the production spelling) or `trades_YYYYMMDD`.
+A day is eligible when it is strictly earlier than today's UTC date minus `HORIZON_DAYS`
+(default 30). The cutoff day and `trades_default` stay in Postgres.
+Each run processes at most `MAX_DAYS_PER_RUN` days (default 3). Both settings
+take positive integers. The cron user connects to `SNAPPER_DB_HOST_TO` as
+`snapper_ro` for this catalog read, using its `~/.pgpass`.
+
+To print the plan to stdout, set `SNAPPER_DB_HOST_TO` to the cron host's
+configured database address and run this from the archive checkout.
+
+```bash
+DRY_RUN=1 bin/retention-trades-horizon.sh
+```
+
+The job processes the selected days oldest first. Before each day it checks
+the one-minute load divided by the CPU count. When that exceeds `LOAD_CEILING`
+(default 3.0), the run ends and the remaining days stay eligible.
+For a day missing from `TRADES-MANIFEST.tsv`, the job calls
+`export-trades-day.sh` to write the compressed CSV and manifest entry.
+Days already in the manifest go straight to verification. The job calls
+`purge-trades-day.sh` with
+`ALLOW_PRODUCTION_TRADES_PURGE=YES` for that invocation. The purge verifies
+the archive and counts the locked leaf before it drops the partition.
+
+A manifest row-count mismatch leaves the leaf in Postgres. The job logs the
+refusal and records the day in `.trades-horizon-retries` under the archive root.
+Future runs select other eligible leaves first and fill spare slots with the
+least recently refused days. This lets new days progress even when old empty
+partitions repeatedly fail verification. Export errors and other purge failures
+trigger the shared `ALERTS.pending` and configured mail alert. See
+`logs/trades-horizon-YYYY-MM.log` for the affected day and reason. Contention
+on `.trades-archive.lock` is a quiet skip.
+
+The suggested cron start is 02:47 Europe/Warsaw, ahead of the 03:17 tick
+retention, Sunday 04:30 candle sweep, 05:00 Polygon ingest and 12:17 partition
+renewal. Use the archive root from [crontab.example.txt](crontab.example.txt).
+
+```cron
+47 2 * * * "${SNAPPER_ARCHIVE_ROOT}/bin/retention-trades-horizon.sh"
+```
 
 ## Polygon publication respects the protected application branch
 
@@ -175,7 +219,8 @@ Run the archive repository's own gate with:
 make check-all
 ```
 
-It checks every shell script's syntax and runs standard-library Python regression
-tests against temporary local Git repositories and a mock GitHub CLI. No market
-API, database, production checkout, notification channel or real GitHub operation
-is used. The same gate runs in this repository's GitHub Actions workflow.
+It checks every shell script's syntax and runs standard-library Python tests
+with local Git repositories and mock cron helpers. When PostgreSQL server tools
+are available to a non-root user, the trades tests start disposable clusters
+on private Unix sockets. The same gate runs in this repository's GitHub Actions
+workflow.

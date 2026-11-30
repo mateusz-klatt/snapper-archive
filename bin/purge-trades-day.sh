@@ -52,8 +52,9 @@ EXPLAIN_STATEMENT_TIMEOUT=${EXPLAIN_STATEMENT_TIMEOUT:-30s}
 }
 
 mkdir -p "$(dirname "$LOCK_FILE")"
-exec 9>"$LOCK_FILE"
-flock -n 9 || {
+# shellcheck source-path=SCRIPTDIR source=_trades-lock.sh disable=SC1091
+. "$(dirname -- "${BASH_SOURCE[0]}")/_trades-lock.sh"
+lock_trades_archive "$LOCK_FILE" || {
   echo "REFUSE $DAY: another trades archive operation holds $LOCK_FILE" >&2
   exit 1
 }
