@@ -53,7 +53,10 @@ SNAPPER_ALERT_EMAIL="root"
 0 5 * * * "${SNAPPER_ARCHIVE_ROOT}/bin/polygon-daily.sh"
 # Daily 03:17 local: export+purge every tick day that fell out of the configured horizon.
 17 3 * * * "${SNAPPER_ARCHIVE_ROOT}/bin/retention-daily.sh"
-# Weekly Sun 04:30 local: sweep closed SCD2 candle versions across the full history.
+# Weekly Sun 04:30 local: invoke the closed-candle sweep. The script starts a
+# new full-history cycle only when the previous one finished at least 28 days
+# ago, and resumes an unfinished cycle on the Sundays in between. Leave the
+# crontab weekly — a monthly entry would delay that resume by up to a month.
 30 4 * * 0 "${SNAPPER_ARCHIVE_ROOT}/bin/retention-weekly-candles.sh"
 # Daily 12:17 local: renew the forward window of daily partitions and report
 # DEFAULT occupancy. Nothing renewed partitions at all until this job existed;

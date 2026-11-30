@@ -22,6 +22,13 @@
 /.trades-backfill.lock
 /p*-*.log
 /.candles.lock
+# In-progress closed-candle cycle. A retry reads it so completed timeframes
+# are not scanned again; it is host runtime, not source.
+/.candles-sweep.state
+/.candles-sweep.state.tmp.*
+# Failure records the coordinator reads when mail cannot deliver. One line
+# per failure: UTC time, job, exit code, log path. Never a secret.
+/ALERTS.pending
 /.polygon.lock
 /.trades-archive.lock
 /.partitions.lock

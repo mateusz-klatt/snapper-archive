@@ -7,11 +7,41 @@
 # complete silence — and one did, for two weeks, until its partitions nearly ran
 # out. MAILTO remains useful, but only for the class of failure that happens
 # BEFORE the redirect: a missing file, a syntax error, a failed exec, an OOM
-# kill. Everything after it has to be mailed by the script itself.
+# kill. Everything after it has to be reported by the script itself.
 #
-# The destination comes from SNAPPER_ALERT_EMAIL in the crontab environment,
-# never from this file. Pointing it at "root" and letting /etc/aliases resolve
-# it keeps the real address in exactly one place on the host.
+# The mail destination comes from SNAPPER_ALERT_EMAIL in the crontab
+# environment, never from this file. Pointing it at "root" and letting
+# /etc/aliases resolve it keeps the real address in exactly one place on the
+# host. On this host `mail` to that alias exits 1, so the mail attempt is not
+# the record anyone actually sees.
+#
+# Every failure is therefore also appended to $ROOT/ALERTS.pending, one line:
+# UTC time, job, exit code, log path. The coordinator reads that file. The line
+# carries nothing else — no mail body, no database URL, no address.
+
+# Append the one-line failure record. Never changes the caller's decision to
+# keep going: a missing directory is logged and swallowed, same as a dead mail
+# channel, but it is not silent.
+snapper_record_pending() {
+  local job="$1" exit_code="$2" logfile="$3"
+  local root="${ROOT:-${SNAPPER_ARCHIVE_ROOT:-}}"
+  if [ -z "$root" ]; then
+    echo "ALERT-PENDING-UNWRITTEN (no archive root) job=$job rc=$exit_code"
+    return 0
+  fi
+  case "$logfile" in
+    *$'\n'*) logfile="${logfile%%$'\n'*}" ;;
+  esac
+  mkdir -p -- "$root" || {
+    echo "ALERT-PENDING-UNWRITTEN (mkdir failed) job=$job rc=$exit_code"
+    return 0
+  }
+  printf '%s %s %s %s\n' "$(date -u +%FT%TZ)" "$job" "$exit_code" "$logfile" \
+    >>"$root/ALERTS.pending" || {
+    echo "ALERT-PENDING-UNWRITTEN (append failed) job=$job rc=$exit_code"
+    return 0
+  }
+}
 
 # Mail one failure summary. Body is the CURRENT run's operational lines only.
 #
@@ -23,8 +53,33 @@
 #   $1  subject
 #   $2  log file to summarise
 #   $3  optional regex marking the start of a run (default: a `=== ` banner)
+#   $4  optional job token for the pending record (derived from the subject)
+#   $5  optional exit code for the pending record (derived from the subject)
 snapper_alert() {
   local subject="$1" logfile="$2" marker="${3:-^=== }"
+  local job="${4:-}" exit_code="${5:-}"
+  if [ -z "$job" ]; then
+    job=$(printf '%s' "$subject" | awk '{print $2}')
+  fi
+  case "$job" in
+    ''|*[!A-Za-z0-9_-]*) job="unknown" ;;
+  esac
+  if [ -z "$exit_code" ]; then
+    if [[ "$subject" =~ exit[[:space:]]([0-9]+) ]]; then
+      exit_code="${BASH_REMATCH[1]}"
+    elif [[ "$subject" =~ rc=([0-9]+) ]]; then
+      exit_code="${BASH_REMATCH[1]}"
+    else
+      exit_code="?"
+    fi
+  fi
+  case "$exit_code" in
+    ''|*[!0-9]*) exit_code="?" ;;
+  esac
+  # The file record comes first, and it is written even when mail is unconfigured
+  # or the mail binary is missing. Those used to return before anyone was told.
+  snapper_record_pending "$job" "$exit_code" "$logfile"
+
   [ -n "${SNAPPER_ALERT_EMAIL:-}" ] || return 0
   command -v mail >/dev/null 2>&1 || return 0
   local body rc=0
@@ -49,7 +104,7 @@ snapper_alert() {
   return 0
 }
 
-# Install an EXIT trap that mails only when the script actually failed.
+# Install an EXIT trap that reports only when the script actually failed.
 #
 # Deliberately EXIT and not ERR. A lock-contention skip is a legitimate
 # `exit 0`, and ERR cannot tell that apart from a failure — it would page
@@ -58,11 +113,11 @@ snapper_alert() {
 # Install it AFTER the flock check, so a skip is never reported, and after the
 # log redirect, so there is a log to summarise.
 #
-#   $1  job name used in the subject
+#   $1  job name used in the subject and the pending record
 #   $2  log file to summarise
 #   $3  optional run-start regex, passed through to snapper_alert
 snapper_alert_on_failure() {
   local job="$1" logfile="$2" marker="${3:-^=== }"
   # shellcheck disable=SC2064
-  trap "rc=\$?; if [ \$rc -ne 0 ]; then snapper_alert \"Snapper ${job} FAILED (exit \$rc)\" \"${logfile}\" \"${marker}\"; fi" EXIT
+  trap "rc=\$?; if [ \$rc -ne 0 ]; then snapper_alert \"Snapper ${job} FAILED (exit \$rc)\" \"${logfile}\" \"${marker}\" \"${job}\" \"\$rc\"; fi" EXIT
 }
