@@ -10,6 +10,65 @@ from pathlib import Path
 
 SWEEP = Path(__file__).resolve().parents[1] / "bin" / "retention-weekly-candles.sh"
 
+# bash echo flushes through __overflow. Redirecting only that flush onto
+# /dev/full makes the ABORT diagnostic's write fail with ENOSPC, which is the
+# status set -e would otherwise keep. Earlier lines do not contain "ABORT:".
+_ABORT_ENOSPC_C = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int __overflow(FILE *fp, int ch) {
+    static int (*real_ov)(FILE *, int) = NULL;
+    static int guard = 0;
+    if (!real_ov)
+        real_ov = dlsym(RTLD_NEXT, "__overflow");
+    if (!real_ov || fp == NULL)
+        return EOF;
+    if (!guard && fp->_IO_write_base && fp->_IO_write_ptr > fp->_IO_write_base) {
+        size_t n = (size_t)(fp->_IO_write_ptr - fp->_IO_write_base);
+        if (memmem(fp->_IO_write_base, n, "ABORT:", 6) != NULL) {
+            int fd = fileno(fp);
+            int saved = dup(fd);
+            int full = open("/dev/full", O_WRONLY);
+            if (saved >= 0 && full >= 0 && dup2(full, fd) >= 0) {
+                guard = 1;
+                int rc = real_ov(fp, ch);
+                guard = 0;
+                dup2(saved, fd);
+                close(saved);
+                close(full);
+                return rc;
+            }
+            if (saved >= 0)
+                close(saved);
+            if (full >= 0)
+                close(full);
+        }
+    }
+    return real_ov(fp, ch);
+}
+"""
+
+
+def _compile_abort_enospc(directory: Path) -> Path:
+    """Build the preload that fails a bash echo of an ABORT line."""
+    source = directory / "abort_enospc.c"
+    library = directory / "abort_enospc.so"
+    source.write_text(_ABORT_ENOSPC_C, encoding="utf-8")
+    compiled = subprocess.run(
+        ["gcc", "-shared", "-fPIC", "-o", str(library), str(source), "-ldl"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if compiled.returncode != 0:
+        raise AssertionError(compiled.stderr)
+    return library
+
 
 def _write_stub(path: Path, script: str) -> None:
     """Create an executable shell stub inside the test workspace."""
@@ -560,3 +619,208 @@ class WeeklyCandleSweepScheduleTest(unittest.TestCase):
             self.assertFalse((archive / "ALERTS.pending").exists())
             log = next((archive / "logs").glob("candles-sweep-*.log")).read_text(encoding="utf-8")
             self.assertIn("SKIP: another candle sweep holds the lock", log)
+
+    def test_failed_archive_keeps_its_status_when_the_abort_line_cannot_be_written(self) -> None:
+        """A full log must not turn the archive exit 17 into the echo's exit 1."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            library = _compile_abort_enospc(root)
+            env = _prepare(
+                root,
+                "printf '%s\\n' \"$*\" >>\"$MOCK_SNAPPER_CALLS\"\nexit 17\n",
+                "printf '%s\\n' \"$@\" >\"$MOCK_MAIL_ARGS\"\ncat >\"$MOCK_MAIL_BODY\"\nexit 0\n",
+            )
+            env["FROM"] = "2023-01-01"
+            env["TO"] = "2026-11-19"
+            env["LD_PRELOAD"] = str(library)
+            archive = Path(env["SNAPPER_ARCHIVE_ROOT"])
+
+            result = _run(env, root)
+
+            self.assertEqual(result.returncode, 17, result.stderr)
+            logfile = next((archive / "logs").glob("candles-sweep-*.log"))
+            log = logfile.read_text(encoding="utf-8")
+            self.assertIn("No space left on device", log)
+            calls = (root / "snapper-calls").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                calls,
+                [
+                    "archive --table candles-audit --closed-only --timeframe 1m "
+                    f"--from 2023-01-01 --to 2026-11-19 --output-dir {archive} --purge"
+                ],
+            )
+            pending = (archive / "ALERTS.pending").read_text(encoding="utf-8")
+            self.assertNotIn("postgresql", pending)
+            self.assertNotIn("offline@example.invalid", pending)
+            _when, job, exit_code, recorded_log = pending.splitlines()[-1].split(" ", 3)
+            self.assertEqual((job, exit_code, recorded_log), ("candles-sweep", "17", str(logfile)))
+            self.assertEqual(
+                (root / "mail-args").read_text(encoding="utf-8").splitlines()[1],
+                "Snapper candles-sweep FAILED (exit 17)",
+            )
+
+    def test_set_but_empty_from_or_to_aborts_before_state_write(self) -> None:
+        """A blank FROM or TO is not a request for the default range."""
+        cases = (
+            ("FROM", {"FROM": "", "TO": "2026-11-19"}),
+            ("TO", {"FROM": "2023-01-01", "TO": ""}),
+        )
+        for name, overrides in cases:
+            with self.subTest(bound=name):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    env = _prepare(
+                        root,
+                        "printf called >>\"$MOCK_SNAPPER_CALLS\"\nexit 0\n",
+                        "printf '%s\\n' \"$@\" >\"$MOCK_MAIL_ARGS\"\ncat >\"$MOCK_MAIL_BODY\"\nexit 0\n",
+                    )
+                    env.update(overrides)
+                    archive = Path(env["SNAPPER_ARCHIVE_ROOT"])
+
+                    result = _run(env, root)
+
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertFalse((root / "snapper-calls").exists())
+                    self.assertFalse((archive / ".candles-sweep.state").exists())
+                    self.assertEqual(list(archive.glob(".candles-sweep.state.tmp.*")), [])
+                    log = next((archive / "logs").glob("candles-sweep-*.log")).read_text(encoding="utf-8")
+                    self.assertIn(f"ABORT: candle sweep {name} is set but empty", log)
+                    pending = (archive / "ALERTS.pending").read_text(encoding="utf-8")
+                    self.assertNotIn("postgresql", pending)
+                    self.assertNotIn("offline@example.invalid", pending)
+                    _when, job, exit_code, _recorded = pending.splitlines()[-1].split(" ", 3)
+                    self.assertEqual((job, exit_code), ("candles-sweep", "1"))
+                    self.assertIn(
+                        "Snapper candles-sweep FAILED (exit 1)",
+                        (root / "mail-args").read_text(encoding="utf-8"),
+                    )
+
+        with self.subTest(bound="unset"):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = _prepare(
+                    root,
+                    "printf '%s\\n' \"$*\" >>\"$MOCK_SNAPPER_CALLS\"\nexit 17\n",
+                    "exit 0\n",
+                )
+                env["TO"] = "2026-11-19"
+                archive = Path(env["SNAPPER_ARCHIVE_ROOT"])
+
+                result = _run(env, root)
+
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertIn(
+                    "--from 2023-01-01 --to 2026-11-19",
+                    (root / "snapper-calls").read_text(encoding="utf-8"),
+                )
+                state = (archive / ".candles-sweep.state").read_text(encoding="utf-8")
+                self.assertIn("cycle_from=2023-01-01\n", state)
+
+        with self.subTest(bound="resume"):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                env = _prepare(
+                    root,
+                    "printf '%s\\n' \"$*\" >>\"$MOCK_SNAPPER_CALLS\"\nexit 17\n",
+                    "exit 0\n",
+                )
+                env["FROM"] = ""
+                env["TO"] = ""
+                archive = Path(env["SNAPPER_ARCHIVE_ROOT"])
+                archive.mkdir(parents=True)
+                (archive / ".candles-sweep.state").write_text(
+                    "last_full_success=\n"
+                    "cycle_from=2024-02-02\n"
+                    "cycle_to=2024-03-03\n"
+                    "done=\n",
+                    encoding="utf-8",
+                )
+
+                result = _run(env, root)
+
+                self.assertEqual(result.returncode, 17, result.stderr)
+                self.assertIn(
+                    "--from 2024-02-02 --to 2024-03-03",
+                    (root / "snapper-calls").read_text(encoding="utf-8"),
+                )
+                log = next((archive / "logs").glob("candles-sweep-*.log")).read_text(encoding="utf-8")
+                self.assertNotIn("set but empty", log)
+
+    def test_missing_or_unreadable_log_still_mails_and_records_pending(self) -> None:
+        """Mail is still attempted when the log cannot be read."""
+        helper = SWEEP.parent / "_alert.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stubs = root / "bin"
+            mail_args = root / "mail-args"
+            mail_body = root / "mail-body"
+            _write_stub(
+                stubs / "mail",
+                "printf '%s\\n' \"$@\" >\"$MOCK_MAIL_ARGS\"\ncat >\"$MOCK_MAIL_BODY\"\nexit 0\n",
+            )
+            driver = root / "drive.sh"
+            driver.write_text(
+                "#!/bin/bash\n"
+                "set -euo pipefail\n"
+                "ROOT=$1\n"
+                "LOG=$2\n"
+                "HELPER=$3\n"
+                ". \"$HELPER\"\n"
+                "snapper_alert "
+                "\"Snapper candles-sweep FAILED (exit 17)\" "
+                "\"$LOG\" '^=== ' candles-sweep 17\n",
+                encoding="utf-8",
+            )
+            driver.chmod(0o755)
+            missing = root / "no such" / "candles-sweep.log"
+            unreadable = root / "secret.log"
+            unreadable.write_text("DB_URL=postgresql://hidden\n", encoding="utf-8")
+            unreadable.chmod(0o000)
+            env = {
+                "PATH": f"{stubs}{os.pathsep}{os.defpath}",
+                "HOME": str(root),
+                "LC_ALL": "C",
+                "SNAPPER_ALERT_EMAIL": "offline@example.invalid",
+                "MOCK_MAIL_ARGS": str(mail_args),
+                "MOCK_MAIL_BODY": str(mail_body),
+            }
+            try:
+                for label, logfile in (("missing", missing), ("unreadable", unreadable)):
+                    with self.subTest(log=label):
+                        if mail_args.exists():
+                            mail_args.unlink()
+                        if mail_body.exists():
+                            mail_body.unlink()
+                        pending = root / "ALERTS.pending"
+                        if pending.exists():
+                            pending.unlink()
+                        result = subprocess.run(
+                            ["bash", str(driver), str(root), str(logfile), str(helper)],
+                            cwd=root,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        body = mail_body.read_text(encoding="utf-8")
+                        self.assertIn("job=candles-sweep", body)
+                        self.assertIn("rc=17", body)
+                        self.assertIn(str(logfile), body)
+                        self.assertNotIn("postgresql", body)
+                        self.assertNotIn("offline@example.invalid", body)
+                        self.assertEqual(
+                            mail_args.read_text(encoding="utf-8").splitlines(),
+                            ["-s", "Snapper candles-sweep FAILED (exit 17)", "offline@example.invalid"],
+                        )
+                        recorded = pending.read_text(encoding="utf-8")
+                        self.assertNotIn("postgresql", recorded)
+                        self.assertNotIn("offline@example.invalid", recorded)
+                        _when, job, exit_code, recorded_log = recorded.splitlines()[-1].split(" ", 3)
+                        self.assertEqual(
+                            (job, exit_code, recorded_log),
+                            ("candles-sweep", "17", str(logfile)),
+                        )
+            finally:
+                unreadable.chmod(0o600)

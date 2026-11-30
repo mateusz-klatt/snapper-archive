@@ -44,8 +44,9 @@ exec >>"$LOG" 2>&1
 . "$(dirname -- "${BASH_SOURCE[0]}")/_alert.sh"
 snapper_alert_on_failure "candles-sweep" "$LOG"
 
-FROM=${FROM:-2023-01-01}
-TO=${TO:-$(date -u -d "today - 7 days" +%F)}
+# FROM and TO stay untouched here. A set-but-empty value must not become the
+# default before the fresh-run check below, and a pinned resume replaces both
+# from the state file without looking at the environment.
 LAST_FULL_SUCCESS=
 CYCLE_FROM=
 CYCLE_TO=
@@ -172,6 +173,19 @@ if [ -n "$CYCLE_FROM" ] || [ -n "$CYCLE_TO" ] || [ "${#DONE_LIST[@]}" -gt 0 ]; t
   echo "=== candles sweep $(date -u +%FT%TZ) range=$FROM..$TO ==="
   echo "RESUME: pinned range=$FROM..$TO done=[${DONE}]"
 else
+  # ${var:-default} cannot tell unset from empty. An explicit blank must abort
+  # before write_state, or the default range would be pinned for 28 days.
+  # Unset still means the default. Resume never reaches this branch.
+  if [ "${FROM+x}" = x ] && [ -z "$FROM" ]; then
+    echo "ABORT: candle sweep FROM is set but empty"
+    exit 1
+  fi
+  if [ "${TO+x}" = x ] && [ -z "$TO" ]; then
+    echo "ABORT: candle sweep TO is set but empty"
+    exit 1
+  fi
+  FROM=${FROM:-2023-01-01}
+  TO=${TO:-$(date -u -d "today - 7 days" +%F)}
   if sweep_is_recent; then
     echo "=== candles sweep $(date -u +%FT%TZ) range=$FROM..$TO ==="
     echo "SKIP: last full success ${LAST_FULL_SUCCESS} is within ${MIN_INTERVAL_DAYS}d"
@@ -211,7 +225,9 @@ for TF in "${TIMEFRAMES[@]}"; do
     echo "OK: timeframe=$TF rc=0 range=$FROM..$TO"
   else
     rc=$?
-    echo "ABORT: timeframe=$TF rc=$rc range=$FROM..$TO"
+    # A full log makes this write fail. Under set -e that failure would become
+    # the job status and hide the archive's own code. Report rc, then exit it.
+    echo "ABORT: timeframe=$TF rc=$rc range=$FROM..$TO" || true
     exit "$rc"
   fi
 done

@@ -82,7 +82,10 @@ snapper_alert() {
 
   [ -n "${SNAPPER_ALERT_EMAIL:-}" ] || return 0
   command -v mail >/dev/null 2>&1 || return 0
-  local body rc=0
+  # `local body` with no value leaves it unset. The test below then hits
+  # set -u when the log is missing or unreadable, and mail never runs.
+  # The fallback is the pending line's facts only: job, exit code, log path.
+  local body="job=${job} rc=${exit_code} log=${logfile}" rc=0
   if [ -r "$logfile" ]; then
     body=$(awk -v m="$marker" '$0 ~ m { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$logfile" \
       | grep -E '^(===|==|--|OK|WARN|ABORT|REFUSE|SKIP|Snapper|refused:|FILE ROWCOUNT|purge mismatch)' \
