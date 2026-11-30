@@ -26,19 +26,19 @@ snapper_record_pending() {
   local job="$1" exit_code="$2" logfile="$3"
   local root="${ROOT:-${SNAPPER_ARCHIVE_ROOT:-}}"
   if [ -z "$root" ]; then
-    echo "ALERT-PENDING-UNWRITTEN (no archive root) job=$job rc=$exit_code"
+    echo "ALERT-PENDING-UNWRITTEN (no archive root) job=$job rc=$exit_code" || true
     return 0
   fi
   case "$logfile" in
     *$'\n'*) logfile="${logfile%%$'\n'*}" ;;
   esac
   mkdir -p -- "$root" || {
-    echo "ALERT-PENDING-UNWRITTEN (mkdir failed) job=$job rc=$exit_code"
+    echo "ALERT-PENDING-UNWRITTEN (mkdir failed) job=$job rc=$exit_code" || true
     return 0
   }
   printf '%s %s %s %s\n' "$(date -u +%FT%TZ)" "$job" "$exit_code" "$logfile" \
     >>"$root/ALERTS.pending" || {
-    echo "ALERT-PENDING-UNWRITTEN (append failed) job=$job rc=$exit_code"
+    echo "ALERT-PENDING-UNWRITTEN (append failed) job=$job rc=$exit_code" || true
     return 0
   }
 }
@@ -99,9 +99,30 @@ snapper_alert() {
   # with it, but the log now says so plainly.
   printf '%s\n' "$body" | mail -s "$subject" "$SNAPPER_ALERT_EMAIL" || rc=$?
   if [ "$rc" -ne 0 ]; then
-    echo "ALERT-UNDELIVERED (mail rc=$rc) subject: $subject"
+    echo "ALERT-UNDELIVERED (mail rc=$rc) subject: $subject" || true
   fi
   return 0
+}
+
+# Report a real failure without ever becoming the process status.
+#
+# $? is taken before any alert work. Writing ALERTS.pending and the log can
+# both fail (a directory where the file should be, a full or closed log).
+# Under set -e that used to abort the shell with status 1 and hide the job's
+# own code. set +e covers the work in between; exit then restores the saved
+# status. Calling exit from an EXIT trap does not re-enter this function.
+_snapper_on_exit() {
+  _snapper_exit_rc=$?
+  set +e
+  if [ "$_snapper_exit_rc" -ne 0 ]; then
+    snapper_alert \
+      "Snapper ${_SNAPPER_ALERT_JOB} FAILED (exit ${_snapper_exit_rc})" \
+      "$_SNAPPER_ALERT_LOG" \
+      "$_SNAPPER_ALERT_MARKER" \
+      "$_SNAPPER_ALERT_JOB" \
+      "$_snapper_exit_rc"
+  fi
+  exit "$_snapper_exit_rc"
 }
 
 # Install an EXIT trap that reports only when the script actually failed.
@@ -110,6 +131,10 @@ snapper_alert() {
 # `exit 0`, and ERR cannot tell that apart from a failure — it would page
 # someone every time two runs overlapped. An EXIT trap reads the real status.
 #
+# The trap text is only the function name. Job, log path and marker stay in
+# variables. Putting them in the trap string would evaluate $, backticks and
+# quotes in a log path when the trap later runs.
+#
 # Install it AFTER the flock check, so a skip is never reported, and after the
 # log redirect, so there is a log to summarise.
 #
@@ -117,7 +142,8 @@ snapper_alert() {
 #   $2  log file to summarise
 #   $3  optional run-start regex, passed through to snapper_alert
 snapper_alert_on_failure() {
-  local job="$1" logfile="$2" marker="${3:-^=== }"
-  # shellcheck disable=SC2064
-  trap "rc=\$?; if [ \$rc -ne 0 ]; then snapper_alert \"Snapper ${job} FAILED (exit \$rc)\" \"${logfile}\" \"${marker}\" \"${job}\" \"\$rc\"; fi" EXIT
+  _SNAPPER_ALERT_JOB=$1
+  _SNAPPER_ALERT_LOG=$2
+  _SNAPPER_ALERT_MARKER=${3:-^=== }
+  trap _snapper_on_exit EXIT
 }

@@ -1,8 +1,10 @@
 """Exercise the weekly candle sweep with offline Snapper and mail stubs."""
 
 import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -363,3 +365,198 @@ class WeeklyCandleSweepScheduleTest(unittest.TestCase):
             self.assertTrue(all(row[1] == "candles-sweep" and row[2] == "9" for row in rows))
             self.assertNotEqual(rows[0][3], "")
             self.assertEqual(rows[0][3], rows[1][3])
+
+    def test_unwritable_alert_sinks_keep_the_job_exit_code(self) -> None:
+        """A failed pending append and an unwritable log must not replace status 17."""
+        helper = SWEEP.parent / "_alert.sh"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "ALERTS.pending").mkdir()
+            probe = root / "probe.sh"
+            probe.write_text(
+                "#!/bin/bash\n"
+                "set -euo pipefail\n"
+                "ROOT=$1\n"
+                "LOG=$2\n"
+                "HELPER=$3\n"
+                "exec >>/dev/full 2>&1\n"
+                ". \"$HELPER\"\n"
+                "snapper_alert_on_failure \"candles-sweep\" \"$LOG\"\n"
+                "exit 17\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(probe), str(root), str(root / "job.log"), str(helper)],
+                cwd=root,
+                env={"PATH": os.defpath, "HOME": str(root), "LC_ALL": "C"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 17, result.stderr)
+
+    def test_log_path_metacharacters_stay_literal(self) -> None:
+        """Spaces, dollars, backticks and quotes in the log path are not evaluated."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / 'a b $NOT_A_VAR `touch sentinel` "quoted"'
+            app = root / "app"
+            stubs = root / "bin"
+            env_file = root / "snapper.env"
+            env_file.write_text("DB_URL=postgresql://test@source.invalid/snapper\n", encoding="utf-8")
+            _write_stub(stubs / "df", "printf 'Avail\\n  100G\\n'\n")
+            _write_stub(
+                app / ".venv" / "bin" / "snapper",
+                "printf '%s\\n' \"$*\" >>\"$MOCK_SNAPPER_CALLS\"\nexit 17\n",
+            )
+            _write_stub(
+                stubs / "mail",
+                "printf '%s\\n' \"$@\" >\"$MOCK_MAIL_ARGS\"\ncat >\"$MOCK_MAIL_BODY\"\nexit 0\n",
+            )
+            env = {
+                "PATH": f"{stubs}{os.pathsep}{os.defpath}",
+                "HOME": str(root),
+                "LC_ALL": "C",
+                "SNAPPER_ARCHIVE_ROOT": str(archive),
+                "SNAPPER_APP_ROOT": str(app),
+                "SNAPPER_ENV_FILE": str(env_file),
+                "SNAPPER_DB_HOST_FROM": "source.invalid",
+                "SNAPPER_DB_HOST_TO": "target.invalid",
+                "SNAPPER_ALERT_EMAIL": "offline@example.invalid",
+                "FROM": "2023-01-01",
+                "TO": "2026-11-19",
+                "MOCK_SNAPPER_CALLS": str(root / "snapper-calls"),
+                "MOCK_MAIL_ARGS": str(root / "mail-args"),
+                "MOCK_MAIL_BODY": str(root / "mail-body"),
+            }
+
+            result = _run(env, root)
+
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertEqual(list(root.rglob("sentinel")), [])
+            logfile = next((archive / "logs").glob("candles-sweep-*.log"))
+            pending = (archive / "ALERTS.pending").read_text(encoding="utf-8")
+            _when, job, exit_code, recorded_log = pending.splitlines()[-1].split(" ", 3)
+            self.assertEqual((job, exit_code, recorded_log), ("candles-sweep", "17", str(logfile)))
+            self.assertIn("$NOT_A_VAR", recorded_log)
+            self.assertIn("`touch sentinel`", recorded_log)
+            self.assertIn('"quoted"', recorded_log)
+            self.assertIn(" ", recorded_log)
+            self.assertEqual(
+                (root / "mail-args").read_text(encoding="utf-8").splitlines()[1],
+                "Snapper candles-sweep FAILED (exit 17)",
+            )
+
+    def test_inverted_range_is_refused_before_it_can_count_as_success(self) -> None:
+        """FROM > TO must alert and must not stamp a 28-day success."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = _prepare(root, "printf called >>\"$MOCK_SNAPPER_CALLS\"\nexit 0\n", "exit 0\n")
+            env["FROM"] = "2026-11-19"
+            env["TO"] = "2023-01-01"
+            archive = Path(env["SNAPPER_ARCHIVE_ROOT"])
+
+            fresh = _run(env, root)
+
+            self.assertEqual(fresh.returncode, 1, fresh.stderr)
+            self.assertFalse((root / "snapper-calls").exists())
+            self.assertFalse((archive / ".candles-sweep.state").exists())
+            self.assertEqual(list(archive.glob(".candles-sweep.state.tmp.*")), [])
+            pending = (archive / "ALERTS.pending").read_text(encoding="utf-8")
+            self.assertIn(" candles-sweep 1 ", f" {pending.splitlines()[-1]} ")
+            log = next((archive / "logs").glob("candles-sweep-*.log")).read_text(encoding="utf-8")
+            self.assertIn("ABORT: candle sweep range must be ISO dates with FROM <= TO (2026-11-19..2023-01-01)", log)
+            self.assertNotIn("last_full_success=", log)
+
+            pinned = (
+                "last_full_success=\n"
+                "cycle_from=2026-11-19\n"
+                "cycle_to=2023-01-01\n"
+                "done=1m\n"
+            )
+            archive.mkdir(parents=True, exist_ok=True)
+            (archive / ".candles-sweep.state").write_text(pinned, encoding="utf-8")
+            resumed = _run(env, root)
+            self.assertEqual(resumed.returncode, 1, resumed.stderr)
+            self.assertFalse((root / "snapper-calls").exists())
+            self.assertEqual((archive / ".candles-sweep.state").read_text(encoding="utf-8"), pinned)
+
+    def test_empty_pinned_range_is_refused_and_not_recorded(self) -> None:
+        """A pin with no dates is not an empty export and not a successful cycle."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = _prepare(root, "printf called >>\"$MOCK_SNAPPER_CALLS\"\nexit 0\n", "exit 0\n")
+            archive = Path(env["SNAPPER_ARCHIVE_ROOT"])
+            pinned = "last_full_success=\ncycle_from=\ncycle_to=\ndone=1m\n"
+            archive.mkdir(parents=True)
+            (archive / ".candles-sweep.state").write_text(pinned, encoding="utf-8")
+
+            result = _run(env, root)
+
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse((root / "snapper-calls").exists())
+            self.assertEqual((archive / ".candles-sweep.state").read_text(encoding="utf-8"), pinned)
+            log = next((archive / "logs").glob("candles-sweep-*.log")).read_text(encoding="utf-8")
+            self.assertIn("ABORT: candle sweep range must be ISO dates with FROM <= TO (..)", log)
+
+    def test_equal_endpoints_are_a_valid_one_day_range(self) -> None:
+        """FROM == TO is a real day, not an inverted range."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = _prepare(root, "printf '%s\\n' \"$*\" >>\"$MOCK_SNAPPER_CALLS\"\nexit 17\n", "exit 0\n")
+            env["FROM"] = "2024-06-01"
+            env["TO"] = "2024-06-01"
+            archive = Path(env["SNAPPER_ARCHIVE_ROOT"])
+
+            result = _run(env, root)
+
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertIn(
+                "--from 2024-06-01 --to 2024-06-01",
+                (root / "snapper-calls").read_text(encoding="utf-8"),
+            )
+            state = (archive / ".candles-sweep.state").read_text(encoding="utf-8")
+            self.assertIn("cycle_from=2024-06-01\n", state)
+            self.assertIn("cycle_to=2024-06-01\n", state)
+            self.assertIn("last_full_success=\n", state)
+
+    def test_locked_first_run_skips_without_writing_state(self) -> None:
+        """Another holder of .candles.lock on a fresh root is a skip, not a cycle."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env = _prepare(root, "printf called >>\"$MOCK_SNAPPER_CALLS\"\nexit 0\n", "exit 1\n")
+            env.pop("SNAPPER_APP_ROOT")
+            archive = Path(env["SNAPPER_ARCHIVE_ROOT"])
+            archive.mkdir(parents=True)
+            lock = archive / ".candles.lock"
+            holder = subprocess.Popen(
+                ["flock", str(lock), "sleep", "30"],
+                start_new_session=True,
+            )
+            try:
+                acquired = False
+                for _ in range(50):
+                    probe = subprocess.run(
+                        ["flock", "-n", str(lock), "true"],
+                        check=False,
+                    )
+                    if probe.returncode != 0:
+                        acquired = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(acquired, "lock holder did not acquire .candles.lock")
+
+                result = _run(env, root)
+            finally:
+                os.killpg(holder.pid, signal.SIGTERM)
+                holder.wait(timeout=5)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / "snapper-calls").exists())
+            self.assertFalse((archive / ".candles-sweep.state").exists())
+            self.assertEqual(list(archive.glob(".candles-sweep.state.tmp.*")), [])
+            self.assertFalse((archive / "ALERTS.pending").exists())
+            log = next((archive / "logs").glob("candles-sweep-*.log")).read_text(encoding="utf-8")
+            self.assertIn("SKIP: another candle sweep holds the lock", log)

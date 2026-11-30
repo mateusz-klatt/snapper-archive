@@ -82,6 +82,25 @@ valid_stamp() {
   date -u -d "$stamp" +%s >/dev/null 2>&1
 }
 
+# ISO dates sort by their UTC epoch. An inverted or blank range makes the
+# archive export nothing and exit 0, which would otherwise be stored as a
+# 28-day success and hide every closed candle for the next month.
+ordered_days() {
+  local from_s to_s
+  from_s=$(date -u -d "$1" +%s) || return 1
+  to_s=$(date -u -d "$2" +%s) || return 1
+  [ "$from_s" -le "$to_s" ]
+}
+
+range_is_runnable() {
+  valid_day "$FROM" && valid_day "$TO" && ordered_days "$FROM" "$TO"
+}
+
+refuse_bad_range() {
+  echo "ABORT: candle sweep range must be ISO dates with FROM <= TO ($FROM..$TO)"
+  exit 1
+}
+
 tf_known() {
   local token="$1" candidate
   for candidate in "${TIMEFRAMES[@]}"; do
@@ -114,6 +133,10 @@ mark_tf_done() {
     tf_done "$candidate" || remaining=1
   done
   if (( remaining == 0 )); then
+    if ! range_is_runnable; then
+      echo "ABORT: refusing to record a successful cycle for range $FROM..$TO"
+      exit 1
+    fi
     LAST_FULL_SUCCESS=$(date -u +%FT%TZ)
     CYCLE_FROM=
     CYCLE_TO=
@@ -143,12 +166,9 @@ for token in "${DONE_LIST[@]}"; do
 done
 
 if [ -n "$CYCLE_FROM" ] || [ -n "$CYCLE_TO" ] || [ "${#DONE_LIST[@]}" -gt 0 ]; then
-  if ! valid_day "$CYCLE_FROM" || ! valid_day "$CYCLE_TO"; then
-    echo "ABORT: incomplete candles sweep state in $STATE"
-    exit 1
-  fi
   FROM=$CYCLE_FROM
   TO=$CYCLE_TO
+  range_is_runnable || refuse_bad_range
   echo "=== candles sweep $(date -u +%FT%TZ) range=$FROM..$TO ==="
   echo "RESUME: pinned range=$FROM..$TO done=[${DONE}]"
 else
@@ -157,10 +177,7 @@ else
     echo "SKIP: last full success ${LAST_FULL_SUCCESS} is within ${MIN_INTERVAL_DAYS}d"
     exit 0
   fi
-  if ! valid_day "$FROM" || ! valid_day "$TO"; then
-    echo "ABORT: candle sweep range is not a pair of UTC dates ($FROM..$TO)"
-    exit 1
-  fi
+  range_is_runnable || refuse_bad_range
   CYCLE_FROM=$FROM
   CYCLE_TO=$TO
   DONE=
