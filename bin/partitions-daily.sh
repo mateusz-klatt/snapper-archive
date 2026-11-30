@@ -39,14 +39,11 @@ FORWARD_DAYS=${FORWARD_DAYS:-30}
 # point.
 #
 #   candles / trades = 30. Their keys are EVENT time, so genuinely late data
-#     belongs on an old day, and nothing scheduled destroys their leaves — the
-#     weekly candle sweep works on rows (SCD2 supersession), not partitions, and
-#     purge-trades-day.sh is not on cron. A wide window here is pure upside: it
-#     absorbs a historical backfill instead of parking it in DEFAULT, which
-#     blocks renewal for every table at once.
+#     belongs on an old day. A wide window absorbs a historical backfill
+#     instead of parking it in DEFAULT. For trades, drop_archived_days below
+#     excludes dates whose exports are already in the trades ledger.
 #
-#   ticks = 6, and deliberately NOT 30. Ticks are the one table whose leaves cron
-#     DROPS. Recreating a leaf for a day retention has already exported and
+#   ticks = 6, and deliberately NOT 30. Recreating a leaf already exported and
 #     purged turns a loud failure into a jam: a late tick would land in that leaf
 #     instead of DEFAULT, retention skips the day because MANIFEST.tsv lists it,
 #     and the next purge attempt dies on `purge mismatch` (leaf rows vs manifest
@@ -57,7 +54,7 @@ FORWARD_DAYS=${FORWARD_DAYS:-30}
 BACKFILL_DAYS_TICKS=${BACKFILL_DAYS_TICKS:-6}
 BACKFILL_DAYS_CANDLES=${BACKFILL_DAYS_CANDLES:-30}
 BACKFILL_DAYS_TRADES=${BACKFILL_DAYS_TRADES:-30}
-# Only ticks are cron-purged, so only ticks are clamped against this.
+# The tick backward window is clamped against the tick retention horizon.
 RETENTION_HORIZON_DAYS=${RETENTION_HORIZON_DAYS:-7}
 # The tool's window is anchor..anchor+13 — a TOTAL span, not an open-ended
 # forward reach — so covering a wider range takes several anchors stepped by
@@ -318,11 +315,8 @@ for TABLE in ticks trades candles; do
   echo "== $TABLE $(date -u +%T)"
   BACK=$(backfill_days_for "$TABLE")
 
-  # Only ticks are purged by cron, so only ticks are clamped: recreating a leaf
-  # for a day already exported and dropped would let a late tick land there
-  # instead of in DEFAULT, after which retention skips the day as manifested and
-  # the next purge dies on a row-count mismatch. Candles and trades have no
-  # scheduled leaf destroyer, so their wide window carries no such interaction.
+  # Keep the tick backward window inside its retention horizon. Both tick
+  # and trade gaps are also filtered against their respective ledgers below.
   if [ "$TABLE" = "ticks" ] && (( BACK >= RETENTION_HORIZON_DAYS )); then
     echo "-- $TABLE backward ${BACK}d reaches the ${RETENTION_HORIZON_DAYS}d retention horizon, clamping"
     BACK=$(( RETENTION_HORIZON_DAYS - 1 ))
