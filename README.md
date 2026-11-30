@@ -69,10 +69,12 @@ so a backward leaf for an already-exported day could accept rows the manifest
 already calls done — wedging retention permanently. Candles and trades key on
 event time, nothing scheduled drops their leaves, and they get four days.
 
-**A nonzero exit is not an alert.** Every script here redirects its own output to
+**A nonzero exit is not an alert by itself.** Every script here redirects its own output to
 a monthly log on startup, so cron has nothing to mail and `MAILTO` would change
-nothing. Failures are mailed explicitly via `SNAPPER_ALERT_EMAIL`, and a run
-that only ever skips on a held lock is caught by a last-success stamp — a skip
+nothing. Failures are mailed explicitly via `SNAPPER_ALERT_EMAIL`, and the same
+failure is appended to `ALERTS.pending` in the archive root (UTC time, job,
+exit code, log path) so a report still lands when `mail` cannot deliver.
+A run that only ever skips on a held lock is caught by a last-success stamp — a skip
 exits zero by design and is otherwise indistinguishable from a quiet healthy day.
 
 **Planner statistics are swept after renewal, because a crash erases them.**

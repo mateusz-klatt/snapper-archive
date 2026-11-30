@@ -93,7 +93,7 @@ mkdir -p "$ROOT/logs"
 notify() {
   # Deliberately NOT wired to `trap ... ERR`: a lock skip is a legitimate exit 0
   # and must not page anyone, and ERR cannot tell the two apart.
-  snapper_alert "$1" "$LOG" '^=== partitions-daily [0-9]'
+  snapper_alert "$1" "$LOG" '^=== partitions-daily [0-9]' "partitions-daily" "${2:-1}"
 }
 
 stale_success_days() {
