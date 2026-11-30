@@ -28,6 +28,7 @@ OUT_DIR="$ROOT/trades"
 MANIFEST=${TRADES_MANIFEST:-"$ROOT/TRADES-MANIFEST.tsv"}
 LOCK_FILE=${TRADES_LOCK_FILE:-"$ROOT/.trades-archive.lock"}
 SCHEMA=${TRADES_SCHEMA:-public}
+SMALL_LEAF_BYTES=1048576
 DB_URL_FILE=${SNAPPER_ENV_FILE:-}
 EXPORT_STATEMENT_TIMEOUT=${EXPORT_STATEMENT_TIMEOUT:-2h}
 EXPLAIN_STATEMENT_TIMEOUT=${EXPLAIN_STATEMENT_TIMEOUT:-30s}
@@ -260,9 +261,27 @@ ORDER BY index_relation.relname;") || {
     fi
   done <<<"$EVENT_TIME_INDEXES"
 
-  if [[ "$PLAN_USES_EVENT_TIME_INDEX" != "true" ]]; then
-    echo "ABORT $DAY: EXPLAIN did not use the trades executed_at index family; COPY was not run" >&2
+  # An empty or near-empty leaf (a feed-outage day) plans as a sequential scan
+  # because there is nothing worth indexing. Scanning at most SMALL_LEAF_BYTES
+  # cannot load production, so only larger leaves must use the index family.
+  LEAF_BYTES=$("${PSQL[@]}" \
+    -c "SET statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT'" \
+    -c "SELECT pg_catalog.pg_relation_size($EXACT_PARTITION::oid)") || {
+      echo "ABORT $DAY: could not measure the exact trades partition" >&2
+      exit 1
+    }
+  [[ "$LEAF_BYTES" =~ ^[0-9]+$ ]] || {
+    echo "ABORT $DAY: unexpected trades partition size result" >&2
     exit 1
+  }
+
+  if [[ "$PLAN_USES_EVENT_TIME_INDEX" != "true" ]]; then
+    if (( LEAF_BYTES <= SMALL_LEAF_BYTES )); then
+      echo "SMALL LEAF $DAY: ${LEAF_BYTES} bytes <= ${SMALL_LEAF_BYTES}; sequential scan accepted"
+    else
+      echo "ABORT $DAY: EXPLAIN did not use the trades executed_at index family; COPY was not run" >&2
+      exit 1
+    fi
   fi
 fi
 
