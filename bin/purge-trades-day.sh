@@ -3,7 +3,7 @@
 #
 # Refuses before connecting unless the trades manifest line and archive exist
 # and the compressed file's sha256 and byte size match. The exact daily
-# partition is revalidated after locking, counted, detached, and dropped in one
+# partition is locked, counted, revalidated, detached, and dropped in one
 # transaction; missing or default-routed days are never purge targets.
 set -euo pipefail
 # A caller's `bash -x` must never trace DB_URL or PGPASSWORD assignments.
@@ -22,14 +22,24 @@ NEXT=$(date -u -d "$DAY + 1 day" +%F)
 
 ROOT=${SNAPPER_ARCHIVE_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}
 MANIFEST=${TRADES_MANIFEST:-"$ROOT/TRADES-MANIFEST.tsv"}
+# DETACH needs ACCESS EXCLUSIVE on the parent. Without a bound, a long reader of
+# trades would queue the DETACH and every feed insert behind it. Give up fast
+# instead; the caller retries the day later.
+PURGE_LOCK_TIMEOUT=${PURGE_LOCK_TIMEOUT-3s}
 LOCK_FILE=${TRADES_LOCK_FILE:-"$ROOT/.trades-archive.lock"}
 SCHEMA=${TRADES_SCHEMA:-public}
 DB_URL_FILE=${SNAPPER_ENV_FILE:-}
-PURGE_STATEMENT_TIMEOUT=${PURGE_STATEMENT_TIMEOUT:-6h}
+# All purge work runs in one DO statement. Allow 15 minutes for a multi-GB
+# leaf count and the DDL together, while lock_timeout bounds each lock wait.
+PURGE_STATEMENT_TIMEOUT=${PURGE_STATEMENT_TIMEOUT:-15min}
 EXPLAIN_STATEMENT_TIMEOUT=${EXPLAIN_STATEMENT_TIMEOUT:-30s}
 
 [[ "$SCHEMA" =~ ^[a-z_][a-z0-9_]*$ ]] || {
   echo "ABORT $DAY: invalid TRADES_SCHEMA" >&2
+  exit 2
+}
+[[ "$PURGE_LOCK_TIMEOUT" =~ ^[1-9][0-9]*(ms|s)$ ]] || {
+  echo "ABORT $DAY: invalid PURGE_LOCK_TIMEOUT" >&2
   exit 2
 }
 [[ "$PURGE_STATEMENT_TIMEOUT" =~ ^[1-9][0-9]*(ms|s|min|h)$ ]] || {
@@ -208,6 +218,7 @@ RELATION="\"$SCHEMA\".\"trades\""
 # mean the day was already purged, is not yet created, or lies outside the
 # attached range; DEFAULT remains a routing failure, never a purge target.
 PARENT_STATE=$("${PSQL[@]}" -F $'\t' \
+  -c "SET lock_timeout='$PURGE_LOCK_TIMEOUT'" \
   -c "SET statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT'" \
   -c "
 SELECT parent.relkind,
@@ -255,6 +266,7 @@ case "$PARENT_RELKIND" in
 esac
 
 PARTITION_DECISION=$("${PSQL[@]}" -F $'\t' \
+  -c "SET lock_timeout='$PURGE_LOCK_TIMEOUT'" \
   -c "SET statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT'" \
   -c "SET TIME ZONE 'UTC'" \
   -c "
@@ -288,29 +300,29 @@ WITH children AS (
   FROM children
   WHERE bound = 'DEFAULT'
 ), decisions AS (
-  SELECT 1 AS priority, 'REFUSE'::text AS mode, ''::name AS nspname, ''::name AS relname
+  SELECT 1 AS priority, 'REFUSE'::text AS mode, ''::text AS target
   WHERE (SELECT count(*) FROM exact_partition) > 1
      OR EXISTS (SELECT 1 FROM exact_partition WHERE relkind <> 'r')
 
   UNION ALL
 
-  SELECT 2, 'PARTITION', nspname, relname
+  SELECT 2, 'PARTITION', oid::text
   FROM exact_partition
   WHERE relkind = 'r'
 
   UNION ALL
 
-  SELECT 3, 'DEFAULT', nspname, relname
+  SELECT 3, 'DEFAULT', format('%I.%I', nspname, relname)
   FROM default_partition
   WHERE NOT EXISTS (SELECT 1 FROM exact_partition)
 
   UNION ALL
 
-  SELECT 4, 'MISSING', ''::name, ''::name
+  SELECT 4, 'MISSING', ''::text
   WHERE NOT EXISTS (SELECT 1 FROM exact_partition)
     AND NOT EXISTS (SELECT 1 FROM default_partition)
 )
-SELECT mode, nspname, relname
+SELECT mode, target
 FROM decisions
 ORDER BY priority
 LIMIT 1;") || {
@@ -322,14 +334,18 @@ LIMIT 1;") || {
   echo "ABORT $DAY: ambiguous trades partition catalog result" >&2
   exit 1
 }
-IFS=$'\t' read -r PARTITION_STATE TARGET_PARTITION_SCHEMA TARGET_PARTITION_NAME \
-  <<<"$PARTITION_DECISION"
+IFS=$'\t' read -r PARTITION_STATE TARGET <<<"$PARTITION_DECISION"
 
 case "$PARTITION_STATE" in
   PARTITION)
+    TARGET_OID=$TARGET
+    [[ "$TARGET_OID" =~ ^[0-9]+$ ]] || {
+      echo "ABORT $DAY: invalid trades partition OID" >&2
+      exit 1
+    }
     ;;
   DEFAULT)
-    echo "REFUSE $DAY: no exact trades partition (already purged, not yet created, or outside the partitioned range); default partition $TARGET_PARTITION_SCHEMA.$TARGET_PARTITION_NAME is not a purge target" >&2
+    echo "REFUSE $DAY: no exact trades partition (already purged, not yet created, or outside the partitioned range); default partition $TARGET is not a purge target" >&2
     exit 1
     ;;
   MISSING)
@@ -342,104 +358,66 @@ case "$PARTITION_STATE" in
     ;;
 esac
 
+# The count and catalog recheck must see commits made while waiting for locks.
 if ! "${PSQL[@]}" \
+  -c "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED" \
   -c "SET statement_timeout='$PURGE_STATEMENT_TIMEOUT'" \
+  -c "SET lock_timeout='$PURGE_LOCK_TIMEOUT'" \
   -c "SET TIME ZONE 'UTC'" \
   -c "
 DO \$\$
 DECLARE
-  parent_oid oid;
-  child_schema name;
-  child_name name;
-  partition_matches integer;
+  leaf text;
   n bigint;
 BEGIN
-  SELECT parent.oid
-    INTO parent_oid
-  FROM pg_catalog.pg_class parent
-  JOIN pg_catalog.pg_namespace parent_namespace
-    ON parent_namespace.oid = parent.relnamespace
-  WHERE parent_namespace.nspname = '$SCHEMA'
-    AND parent.relname = 'trades';
+  SELECT format('%I.%I', ns.nspname, child.relname) INTO STRICT leaf
+  FROM pg_catalog.pg_class child
+  JOIN pg_catalog.pg_namespace ns ON ns.oid = child.relnamespace
+  WHERE child.oid = $TARGET_OID;
 
-  IF parent_oid IS NULL THEN
-    RAISE EXCEPTION 'trades parent disappeared before purge';
+  EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', leaf);
+  IF leaf::regclass::oid <> $TARGET_OID THEN
+    RAISE EXCEPTION 'trades partition replaced before count';
   END IF;
 
-  LOCK TABLE ONLY $RELATION IN ACCESS EXCLUSIVE MODE;
+  EXECUTE format('SELECT count(*) FROM ONLY %s', leaf) INTO n;
+  IF n <> $ROWS THEN
+    RAISE EXCEPTION 'purge mismatch for $DAY: partition rows % vs manifest $ROWS', n;
+  END IF;
 
+  -- Feed inserts into other days can proceed throughout the count above.
+  -- Take the parent lock only for the final catalog check and DDL.
+  LOCK TABLE ONLY $RELATION IN ACCESS EXCLUSIVE MODE;
   IF NOT EXISTS (
     SELECT 1
     FROM pg_catalog.pg_partitioned_table partitioned
     JOIN pg_catalog.pg_attribute key_column
       ON key_column.attrelid = partitioned.partrelid
      AND key_column.attnum = partitioned.partattrs[0]
-    WHERE partitioned.partrelid = parent_oid
+    JOIN pg_catalog.pg_inherits inheritance
+      ON inheritance.inhparent = partitioned.partrelid
+    JOIN pg_catalog.pg_class child
+      ON child.oid = inheritance.inhrelid
+    WHERE partitioned.partrelid = '$RELATION'::regclass
       AND partitioned.partstrat = 'r'
       AND partitioned.partnatts = 1
       AND partitioned.partexprs IS NULL
       AND key_column.attname = 'executed_at'
+      AND child.oid = $TARGET_OID
+      AND NOT inheritance.inhdetachpending
+      AND child.relispartition
+      AND child.relkind = 'r'
+      AND pg_catalog.pg_get_expr(child.relpartbound, child.oid) = format(
+        'FOR VALUES FROM (%L) TO (%L)',
+        '$LOWER'::timestamptz,
+        '$UPPER'::timestamptz
+      )
   ) THEN
-    RAISE EXCEPTION 'trades partition key changed before purge';
+    RAISE EXCEPTION 'exact trades partition changed before purge';
   END IF;
 
-  SELECT count(*)
-    INTO partition_matches
-  FROM pg_catalog.pg_inherits inheritance
-  JOIN pg_catalog.pg_class child
-    ON child.oid = inheritance.inhrelid
-  WHERE inheritance.inhparent = parent_oid
-    AND child.relispartition
-    AND child.relkind = 'r'
-    AND pg_catalog.pg_get_expr(child.relpartbound, child.oid) = format(
-      'FOR VALUES FROM (%L) TO (%L)',
-      '$LOWER'::timestamptz,
-      '$UPPER'::timestamptz
-    );
-
-  IF partition_matches <> 1 THEN
-    RAISE EXCEPTION 'exact trades partition changed before purge: found %', partition_matches;
-  END IF;
-
-  SELECT child_namespace.nspname, child.relname
-    INTO STRICT child_schema, child_name
-  FROM pg_catalog.pg_inherits inheritance
-  JOIN pg_catalog.pg_class child
-    ON child.oid = inheritance.inhrelid
-  JOIN pg_catalog.pg_namespace child_namespace
-    ON child_namespace.oid = child.relnamespace
-  WHERE inheritance.inhparent = parent_oid
-    AND child.relispartition
-    AND child.relkind = 'r'
-    AND pg_catalog.pg_get_expr(child.relpartbound, child.oid) = format(
-      'FOR VALUES FROM (%L) TO (%L)',
-      '$LOWER'::timestamptz,
-      '$UPPER'::timestamptz
-    );
-
-  EXECUTE format(
-    'LOCK TABLE ONLY %I.%I IN ACCESS EXCLUSIVE MODE',
-    child_schema,
-    child_name
-  );
-  EXECUTE format(
-    'SELECT count(*) FROM ONLY %I.%I',
-    child_schema,
-    child_name
-  ) INTO n;
-
-  IF n <> $ROWS THEN
-    RAISE EXCEPTION 'purge mismatch for $DAY: partition rows % vs manifest $ROWS', n;
-  END IF;
-
-  EXECUTE format(
-    'ALTER TABLE %I.%I DETACH PARTITION %I.%I',
-    '$SCHEMA',
-    'trades',
-    child_schema,
-    child_name
-  );
-  EXECUTE format('DROP TABLE %I.%I', child_schema, child_name);
+  EXECUTE format('ALTER TABLE %I.%I DETACH PARTITION %s', '$SCHEMA', 'trades', leaf);
+  EXECUTE format('DROP TABLE %s', leaf);
   RAISE NOTICE 'purged $DAY via partition: % rows', n;
 END
 \$\$;"; then

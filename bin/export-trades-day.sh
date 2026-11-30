@@ -28,6 +28,7 @@ OUT_DIR="$ROOT/trades"
 MANIFEST=${TRADES_MANIFEST:-"$ROOT/TRADES-MANIFEST.tsv"}
 LOCK_FILE=${TRADES_LOCK_FILE:-"$ROOT/.trades-archive.lock"}
 SCHEMA=${TRADES_SCHEMA:-public}
+SMALL_LEAF_BYTES=1048576
 DB_URL_FILE=${SNAPPER_ENV_FILE:-}
 EXPORT_STATEMENT_TIMEOUT=${EXPORT_STATEMENT_TIMEOUT:-2h}
 EXPLAIN_STATEMENT_TIMEOUT=${EXPLAIN_STATEMENT_TIMEOUT:-30s}
@@ -142,20 +143,19 @@ PSQL=(
 )
 
 RELATION="\"$SCHEMA\".\"trades\""
-QUERY="SELECT $TRADE_EXPORT_COLUMNS_V1
-FROM $RELATION
+trade_query() {
+  echo "SELECT $TRADE_EXPORT_COLUMNS_V1
+FROM $1
 WHERE executed_at >= '$LOWER'::timestamptz
   AND executed_at < '$UPPER'::timestamptz
 ORDER BY executed_at, id"
+}
+QUERY=$(trade_query "$RELATION")
 
 # DEFAULT can legitimately plan and COPY zero rows after an old daily leaf has
 # been dropped. Require the day's own ordinary leaf from the catalog so a
 # successful export still means the whole day was present, even when it is empty.
-EXACT_PARTITION=$("${PSQL[@]}" \
-  -c "SET statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT'" \
-  -c "SET TIME ZONE 'UTC'" \
-  -c "
-SELECT child.oid
+EXACT_PARTITION_SQL="SELECT child.oid
 FROM pg_catalog.pg_class parent
 JOIN pg_catalog.pg_namespace parent_namespace
   ON parent_namespace.oid = parent.relnamespace
@@ -174,13 +174,18 @@ WHERE parent_namespace.nspname = '$SCHEMA'
   AND partitioned.partnatts = 1
   AND partitioned.partexprs IS NULL
   AND key_column.attname = 'executed_at'
+  AND NOT inheritance.inhdetachpending
   AND child.relispartition
   AND child.relkind = 'r'
   AND pg_catalog.pg_get_expr(child.relpartbound, child.oid) = format(
     'FOR VALUES FROM (%L) TO (%L)',
     '$LOWER'::timestamptz,
     '$UPPER'::timestamptz
-  );") || {
+  )"
+EXACT_PARTITION=$("${PSQL[@]}" \
+  -c "SET statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT'" \
+  -c "SET TIME ZONE 'UTC'" \
+  -c "$EXACT_PARTITION_SQL") || {
   echo "ABORT $DAY: could not resolve the exact trades partition" >&2
   exit 1
 }
@@ -203,6 +208,8 @@ PLAN=$("${PSQL[@]}" \
   -c "EXPLAIN (COSTS ON, VERBOSE OFF) $QUERY")
 echo "EXPLAIN $SCHEMA.trades executed_at [$LOWER, $UPPER):"
 printf '%s\n' "$PLAN"
+COPY_SMALL_LEAF=false
+COPY_QUERY=$QUERY
 if [[ "$SCHEMA" == "public" ]]; then
   EVENT_TIME_INDEXES=$("${PSQL[@]}" \
     -c "SET statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT'" \
@@ -260,11 +267,65 @@ ORDER BY index_relation.relname;") || {
     fi
   done <<<"$EVENT_TIME_INDEXES"
 
+  # An empty or near-empty leaf (a feed-outage day) plans as a sequential scan
+  # because there is nothing worth indexing. Scanning at most SMALL_LEAF_BYTES
+  # cannot load production, so only larger leaves must use the index family.
   if [[ "$PLAN_USES_EVENT_TIME_INDEX" != "true" ]]; then
-    echo "ABORT $DAY: EXPLAIN did not use the trades executed_at index family; COPY was not run" >&2
-    exit 1
+    LEAF_BYTES=$("${PSQL[@]}" \
+      -c "SET statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT'" \
+      -c "SELECT pg_catalog.pg_relation_size($EXACT_PARTITION::oid)") || {
+        echo "ABORT $DAY: could not measure the exact trades partition" >&2
+        exit 1
+      }
+    [[ "$LEAF_BYTES" =~ ^[0-9]+$ ]] || {
+      echo "ABORT $DAY: unexpected trades partition size result" >&2
+      exit 1
+    }
+    if (( LEAF_BYTES > SMALL_LEAF_BYTES )); then
+      echo "ABORT $DAY: EXPLAIN did not use the trades executed_at index family; COPY was not run" >&2
+      exit 1
+    fi
+
+    COPY_SMALL_LEAF=true
+    COPY_QUERY=$(trade_query 'ONLY :"leaf_schema".:"leaf_name"')
+    echo "SMALL LEAF $DAY: ${LEAF_BYTES} bytes; rechecking the locked leaf before COPY"
   fi
 fi
+
+copy_trades() {
+  # SHARE freezes the small heap size through COPY. On the parent path,
+  # ACCESS SHARE permits feed inserts while blocking an ordinary DETACH.
+  # With ON_ERROR_STOP, \gset requires one row and keeps it out of the CSV.
+  # Use a fresh catalog snapshot after any wait to acquire the lock.
+  if ! "${PSQL[@]}" --single-transaction -f - <<SQL
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+SET LOCAL statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT';
+\if $COPY_SMALL_LEAF
+SELECT ns.nspname AS leaf_schema, child.relname AS leaf_name
+FROM pg_catalog.pg_class child
+JOIN pg_catalog.pg_namespace ns ON ns.oid = child.relnamespace
+WHERE child.oid = $EXACT_PARTITION \gset
+LOCK TABLE ONLY :"leaf_schema".:"leaf_name" IN SHARE MODE;
+\else
+LOCK TABLE ONLY $RELATION IN ACCESS SHARE MODE;
+\endif
+
+$EXACT_PARTITION_SQL
+  AND child.oid = $EXACT_PARTITION
+\if $COPY_SMALL_LEAF
+  AND child.oid = format('%I.%I', :'leaf_schema', :'leaf_name')::regclass
+  AND pg_catalog.pg_relation_size(child.oid) <= $SMALL_LEAF_BYTES
+\endif
+\gset verified_
+
+SET LOCAL statement_timeout='$EXPORT_STATEMENT_TIMEOUT';
+COPY ($COPY_QUERY) TO STDOUT (FORMAT csv, HEADER);
+SQL
+  then
+    echo "ABORT $DAY: partition verification or COPY failed for trades partition $EXACT_PARTITION" >&2
+    return 1
+  fi
+}
 
 count_csv_rows() {
   nice -n19 ionice -c3 python3 -c '
@@ -314,9 +375,7 @@ PART=$(mktemp "$OUT_DIR/.trades-$DAY.csv.zst.part.XXXXXX")
 
 count_csv_rows <"$COUNT_FIFO" >"$ROW_COUNT_FILE" &
 COUNT_PID=$!
-"${PSQL[@]}" \
-  -c "SET statement_timeout='$EXPORT_STATEMENT_TIMEOUT'" \
-  -c "COPY ($QUERY) TO STDOUT (FORMAT csv, HEADER)" \
+copy_trades \
   | tee "$COUNT_FIFO" \
   | nice -n19 ionice -c3 zstd -T4 -6 -q -f -o "$PART"
 wait "$COUNT_PID"
