@@ -19,10 +19,12 @@ REF_ROOT=""
 CHILD=""
 PR_NUMBER=""
 PR_HEAD=""
+PR_AUTO=false
 AUTO_HEAD=""
 BASE=""
 SUB=""
 GH_REPOSITORY=""
+CHECK_ATTEMPTS=${SNAPPER_GITLINK_CHECK_ATTEMPTS:-26}
 
 failure() {
   local count
@@ -67,6 +69,7 @@ fi
 [[ -n "$REPO" && -d "$REPO" ]] || failure 'SNAPPER_APP_ROOT must name the application checkout'
 [[ -n "$REMOTES" ]] || failure 'SNAPPER_GITLINK_REMOTES must name the existing remotes'
 command -v gh >/dev/null 2>&1 || failure 'GitHub CLI is required'
+[[ "$CHECK_ATTEMPTS" =~ ^([1-9]|[1-9][0-9])$ ]] || failure 'check attempts must be between 1 and 99'
 RUN_DIR=$(mktemp -d "$ROOT/.polygon-gitlink.XXXXXX") || failure 'cannot create publication workspace'
 REF_ROOT="refs/snapper-polygon-publish/run-$BASHPID-$RANDOM"
 CHILD="$REPO/data/polygon"
@@ -128,24 +131,26 @@ fetch_master() {
 }
 
 read_pr() {
-  local rows number head managed cross extra count=0
+  local rows number head managed cross auto extra count=0
   PR_NUMBER=""
   PR_HEAD=""
+  PR_AUTO=false
   rows=$(gh pr list --repo "$GH_REPOSITORY" --state open --base master --head "$BRANCH" \
-    --json number,headRefOid,body,isCrossRepository \
-    --jq '.[] | [.number, .headRefOid, (.body | contains("<!-- snapper-polygon-gitlink:v1 -->")), .isCrossRepository] | @tsv' \
+    --json number,headRefOid,body,isCrossRepository,autoMergeRequest \
+    --jq '.[] | [.number, .headRefOid, (.body | contains("<!-- snapper-polygon-gitlink:v1 -->")), .isCrossRepository, (.autoMergeRequest != null)] | @tsv' \
     </dev/null 2>/dev/null) || failure 'cannot inspect the automation pull request'
   if [[ -z "$rows" ]]; then
     return
   fi
-  while IFS=$'\t' read -r number head managed cross extra; do
+  while IFS=$'\t' read -r number head managed cross auto extra; do
     [[ -n "$number" ]] || continue
     count=$((count + 1))
     [[ "$number" =~ ^[1-9][0-9]*$ && "$head" =~ ^[0-9a-f]{40}$ \
-       && "$managed" = true && "$cross" = false && -z "$extra" ]] \
+       && "$managed" = true && "$cross" = false && "$auto" =~ ^(true|false)$ && -z "$extra" ]] \
       || failure 'refusing an unmanaged automation pull request'
     PR_NUMBER=$number
     PR_HEAD=$head
+    PR_AUTO=$auto
   done <<<"$rows"
   [[ "$count" = 1 ]] || failure 'multiple automation pull requests require review'
 }
@@ -212,6 +217,71 @@ publish_branch() {
     || failure 'cannot fast-forward the automation branch; retry after reviewing concurrent changes'
 }
 
+inspect_checks() {
+  local project=${GH_REPOSITORY#github.com/} kind number head commit state created merge_state more base_ref head_ref managed
+  local name status conclusion app event workflow branch started matching_pr required=0 pending=0
+  CHECK_VERDICT=pending
+  # Read the PR and the rollup on its last commit together. The app and workflow
+  # file distinguish our build from a status or another integration with its name.
+  gh api graphql --hostname github.com -f owner="${project%/*}" -f repo="${project#*/}" -F number="$PR_NUMBER" \
+    -f query='query($owner:String!,$repo:String!,$number:Int!) {
+      repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
+        number state createdAt baseRefName headRefName headRefOid isCrossRepository body mergeStateStatus
+        commits(last:1) { nodes { commit { oid
+          statusCheckRollup { contexts(first:100) { pageInfo { hasNextPage } nodes {
+            __typename ... on StatusContext { context state }
+            ... on CheckRun { name status conclusion checkSuite { app { slug } branch { name }
+              matchingPullRequests(first:2) { nodes { number } } workflowRun { createdAt event file { path } } } }
+          } } }
+        } } }
+      } }
+    }' --jq '.data.repository.pullRequest as $pr | $pr.commits.nodes[0].commit as $commit |
+      $commit.statusCheckRollup.contexts as $checks |
+      (["PR",$pr.number,$pr.headRefOid,$commit.oid,$pr.state,$pr.createdAt,$pr.mergeStateStatus,($checks.pageInfo.hasNextPage // false),
+        $pr.baseRefName,$pr.headRefName,($pr.isCrossRepository == false and ($pr.body | contains("<!-- snapper-polygon-gitlink:v1 -->")))] | @tsv),
+      ($checks.nodes[]? | [.__typename,.name // .context,.status // .state,.conclusion // "-",
+        .checkSuite.app.slug // "-",.checkSuite.workflowRun.event // "-",.checkSuite.workflowRun.file.path // "-",
+        .checkSuite.branch.name // "-",.checkSuite.workflowRun.createdAt // "-",
+        ([.checkSuite.matchingPullRequests.nodes[]?.number | tostring] | join(","))] | @tsv)' \
+    </dev/null >"$RUN_DIR/checks" 2>/dev/null || failure 'cannot inspect pull-request checks'
+  {
+    IFS=$'\t' read -r kind number head commit state created merge_state more base_ref head_ref managed \
+      || failure 'missing pull-request check response'
+    [[ "$kind" = PR && "$number" = "$PR_NUMBER" && "$head" = "$NEW_HEAD" && "$commit" = "$NEW_HEAD" \
+       && "$base_ref" = master && "$head_ref" = "$BRANCH" && "$managed" = true ]] \
+      || failure 'pull-request checks do not match the selected head'
+    [[ "$more" = false ]] || failure 'incomplete pull-request check rollup'
+    if [[ "$state" = MERGED ]]; then CHECK_VERDICT=merged; return; fi
+    [[ "$state" = OPEN ]] || failure 'managed pull request was closed before merging'
+    while IFS=$'\t' read -r kind name status conclusion app event workflow branch started matching_pr; do
+      case "$kind" in
+        StatusContext)
+          case "$status" in
+            SUCCESS) ;;
+            EXPECTED|PENDING) pending=1 ;;
+            *) failure "PR #$number status $name ended with $status" ;;
+          esac ;;
+        CheckRun)
+          if [[ "$status" != COMPLETED ]]; then pending=1; continue; fi
+          if [[ "$name" = build-test && "$app" = github-actions && "$event" = pull_request \
+                && "$workflow" = .github/workflows/ci.yml && "$branch" = "$BRANCH" && "$matching_pr" = "$number" \
+                && ( "$started" = "$created" || "$started" > "$created" ) ]]; then
+            [[ "$conclusion" = SUCCESS ]] || failure "PR #$number build-test ended with $conclusion"
+            required=1
+          fi
+          case "$conclusion" in
+            SUCCESS|NEUTRAL|SKIPPED) ;;
+            *) failure "PR #$number check $name ended with $conclusion" ;;
+          esac ;;
+        *) failure 'unknown pull-request check type' ;;
+      esac
+    done
+  } <"$RUN_DIR/checks"
+  if [[ "$required" = 1 && "$pending" = 0 && ( "$merge_state" = CLEAN || "$merge_state" = HAS_HOOKS ) ]]; then
+    CHECK_VERDICT=ready
+  fi
+}
+
 queue_pr() {
   if [[ -z "$PR_NUMBER" ]]; then
     printf '%s\n\n%s\n%s\n' "$PR_MARKER" \
@@ -223,13 +293,20 @@ queue_pr() {
     read_pr
     [[ -n "$PR_NUMBER" ]] || failure 'created pull request is not visible'
   fi
-  # GitHub may reject enabling auto-merge once the PR is already clean. A
-  # normal merge with the identical head fence still enforces every rule.
-  if ! gh pr merge "$PR_NUMBER" --repo "$GH_REPOSITORY" --auto --merge --match-head-commit "$NEW_HEAD" \
-    </dev/null >/dev/null 2>&1; then
-    gh pr merge "$PR_NUMBER" --repo "$GH_REPOSITORY" --merge --match-head-commit "$NEW_HEAD" \
-      </dev/null >/dev/null 2>&1 || failure 'cannot request a policy-compliant merge at the expected head'
-  fi
+  # Tomorrow's daily snapshot usually supersedes this one. Give this PR's
+  # 60-minute Actions build time to finish, then leave a slow PR for re-entry.
+  local attempt
+  for ((attempt=1; attempt<=CHECK_ATTEMPTS; attempt++)); do
+    inspect_checks
+    case "$CHECK_VERDICT" in
+      merged) return ;;
+      ready)
+        gh pr merge "$PR_NUMBER" --repo "$GH_REPOSITORY" --merge --match-head-commit "$NEW_HEAD" \
+          </dev/null >/dev/null 2>&1 || failure 'cannot merge the checked pull-request head'
+        return ;;
+    esac
+    if (( attempt < CHECK_ATTEMPTS )); then sleep 180; fi
+  done
 }
 
 note_pending() {
@@ -283,6 +360,10 @@ fetch_master
 read_pr
 fetch_automation
 validate_automation
+if [[ "$PR_AUTO" = true ]]; then
+  gh pr merge "$PR_NUMBER" --repo "$GH_REPOSITORY" --disable-auto </dev/null >/dev/null 2>&1 \
+    || failure 'cannot disable previously armed auto-merge on the managed pull request'
+fi
 RECORDED=$(git rev-parse "$BASE:data/polygon") || failure 'cannot inspect the canonical Polygon pin'
 if [[ "$RECORDED" = "$SUB" ]]; then
   if [[ -n "$PR_NUMBER" ]]; then
