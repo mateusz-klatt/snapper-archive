@@ -53,6 +53,9 @@ def git(repository: str, *args: str) -> str:
 
 def repository_binding(args: list[str]) -> str:
     """Model an explicit selector or the conflicting configured GitHub default."""
+    if args[:2] == ["api", "graphql"]:
+        values = dict(arg.split("=", 1) for arg in args if "=" in arg)
+        return f'{args[args.index("--hostname") + 1]}/{values["owner"]}/{values["repo"]}'
     if "--repo" in args:
         return args[args.index("--repo") + 1]
     default = subprocess.check_output(
@@ -76,7 +79,7 @@ def main() -> int:
         stream.write(json.dumps(args) + "\n")
     if "--admin" in args or "--approve" in args or args[:2] == ["pr", "review"]:
         return 90
-    if len(args) < 2 or args[0] != "pr":
+    if len(args) < 2 or (args[0] != "pr" and args[:2] != ["api", "graphql"]):
         return 91
     if os.environ.get("GH_REPO") or os.environ.get("GH_HOST"):
         return 94
@@ -96,13 +99,49 @@ def main() -> int:
     if state["fail_operation"] == operation:
         return 7
     branch = "refs/heads/automation/polygon-gitlink"
+    if operation == "graphql":
+        if not state["open"] or f'number={state["number"]}' not in args:
+            return 15
+        head = git(origin, "rev-parse", branch)
+        replay = os.environ.get("MOCK_GRAPHQL_REPLAY")
+        if replay:
+            response = sorted(Path(replay).glob("*.json"))[0]
+            body = response.read_text().replace("CURRENT_TEST_HEAD", head)
+            response.unlink()
+            projection = args[args.index("--jq") + 1]
+            subprocess.run(["jq", "-r", projection], input=body, text=True, check=True)
+            return 1 if response.stem.endswith("-error") else 0
+        scenario = state.get("checks", "green")
+        observed = "0"*40 if scenario == "stale" else head
+        merge_state = "BLOCKED" if scenario == "review" else "CLEAN"
+        target = "other" if scenario == "retargeted" else "master"
+        print(f'PR\t{state["number"]}\t{head}\t{observed}\tOPEN\t2000-01-01T00:00:00Z\t{merge_state}\tfalse'
+              f'\t{target}\tautomation/polygon-gitlink\ttrue')
+        print("CheckRun\tauto-merge\tCOMPLETED\tSKIPPED\tgithub-actions\tpull_request\t.github/workflows/dependabot.yml")
+        if scenario != "absent":
+            app = "another-app" if scenario == "wrong_app" else "github-actions"
+            event = "push" if scenario == "wrong_event" else "pull_request"
+            workflow = "other" if scenario == "wrong_workflow" else "ci"
+            if scenario == "delayed" and not Path(os.environ["MOCK_SLEEP"]).exists():
+                scenario = "IN_PROGRESS"
+            status = scenario if scenario in ("QUEUED", "IN_PROGRESS") else "COMPLETED"
+            conclusion = scenario if scenario in ("FAILURE", "SKIPPED") else "SUCCESS"
+            branch_name = "foreign" if scenario == "wrong_branch" else "automation/polygon-gitlink"
+            started = "1999-12-31T23:59:59Z" if scenario == "old_run" else "2000-01-01T00:00:01Z"
+            matched = "2" if scenario == "wrong_pr" else str(state["number"])
+            print(f"CheckRun\tbuild-test\t{status}\t{conclusion}\t{app}\t{event}\t.github/workflows/{workflow}.yml"
+                  f"\t{branch_name}\t{started}\t{matched}")
+        if scenario in ("other_pending", "other_failed"):
+            status = "PENDING" if scenario == "other_pending" else "ERROR"
+            print(f"StatusContext\tother\t{status}\t-\t-\t-\t-")
+        return 0
     if operation == "list":
         if state["open"]:
             head = git(origin, "rev-parse", branch)
             print(
                 f'{state["number"]}\t{head}\t'
                 f'{str(state["managed"]).lower()}\t'
-                f'{str(state["cross_repository"]).lower()}'
+                f'{str(state["cross_repository"]).lower()}\t{str(state.get("auto", False)).lower()}'
             )
         return 0
     if operation == "create":
@@ -126,6 +165,12 @@ def main() -> int:
         print("Closed synthetic pull request")
         return 0
     if operation == "merge":
+        if "--disable-auto" in args:
+            if not state["open"] or not state.get("auto", False):
+                return 16
+            state["auto"] = False
+            path.write_text(json.dumps(state))
+            return 0
         required = {"--merge", "--match-head-commit"}
         if not required.issubset(args) or not state["open"]:
             return 11
@@ -133,9 +178,7 @@ def main() -> int:
         expected = args[args.index("--match-head-commit") + 1]
         if expected != head or state["fail_operation"] == "match_head":
             return 12
-        if state["fail_operation"] == "auto_clean" and "--auto" in args:
-            return 13
-        if state["merge_immediately"] or state["fail_operation"] == "auto_clean":
+        if state["merge_immediately"]:
             base = git(origin, "rev-parse", "refs/heads/master")
             tree = git(origin, "rev-parse", f"{head}^{{tree}}")
             merged = git(
@@ -250,6 +293,8 @@ class PublisherTests(unittest.TestCase):
             "SNAPPER_APP_ROOT": str(self.app),
             "SNAPPER_ARCHIVE_ROOT": str(self.archive),
             "SNAPPER_GITLINK_REMOTES": "origin mirror",
+            "SNAPPER_GITLINK_CHECK_ATTEMPTS": "1",
+            "MOCK_SLEEP": str(self.base / "poll-waits"),
             "MOCK_REAL_GIT": self.real_git,
             "MOCK_GH_ORIGIN": str(self.origin),
             "MOCK_GH_DECOY_ORIGIN": str(self.decoy_origin),
@@ -264,6 +309,7 @@ class PublisherTests(unittest.TestCase):
         for path, source in [
             (self.bin / "gh", GH_SCRIPT),
             (self.bin / "git", GIT_SCRIPT),
+            (self.bin / "sleep", '#!/bin/sh\n[ "$1" = 180 ] || exit 1\necho "$1" >>"$MOCK_SLEEP"\n'),
         ]:
             path.write_text(source)
             path.chmod(0o755)
@@ -597,7 +643,7 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.rev(self.app, f"{head}:data/polygon"), self.target)
         self.assertEqual(len(self.calls("create")), 1)
         self.assertTrue(self.state()["open"])
-        self.assertIn("--auto", self.calls("merge")[0])
+        self.assertNotIn("--auto", self.calls("merge")[0])
         self.assertIn("--match-head-commit", self.calls("merge")[0])
 
     def test_explicit_repository_ignores_configured_and_ambient_defaults(self) -> None:
@@ -842,7 +888,7 @@ class PublisherTests(unittest.TestCase):
         self.assertTrue(self.state()["open"])
 
     def test_api_merge_failure_reports_first_failure(self) -> None:
-        """A rejected auto-merge request is a publication failure on its first run."""
+        """A rejected merge request is a publication failure on its first run."""
         self.write_state(fail_operation="merge")
         self.assert_first_failure(self.invoke())
         self.assertTrue(self.state()["open"])
@@ -854,14 +900,13 @@ class PublisherTests(unittest.TestCase):
         self.assert_first_failure(self.invoke())
         self.assertEqual(self.rev(self.origin, "master"), self.initial_master)
         calls = self.calls("merge")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
         head = self.rev(self.origin, BRANCH)
         for call in calls:
             self.assertIn("--merge", call)
             self.assertIn("--match-head-commit", call)
             self.assertEqual(call[call.index("--match-head-commit") + 1], head)
-        self.assertIn("--auto", calls[0])
-        self.assertNotIn("--auto", calls[1])
+        self.assertNotIn("--auto", calls[0])
 
     def test_stale_pr_closes_when_canonical_already_has_new_target(self) -> None:
         """An old pending PR is closed before it could restore an older data pin."""
@@ -911,25 +956,183 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.rev(self.mirror, "master"), divergent)
         self.assertEqual(self.rev(self.origin, "master"), self.initial_master)
 
-    def test_clean_auto_merge_rejection_falls_back_with_same_head_fence(self) -> None:
-        """An already-clean PR falls back to an ordinary merge with the identical fence."""
-        self.write_state(fail_operation="auto_clean")
+    def test_immediately_mergeable_pr_waits_for_exact_ci_and_reuses_head(self) -> None:
+        """GitHub would immediately merge even while checks were absent or running."""
+        for scenario in ("absent", "QUEUED", "IN_PROGRESS", "wrong_app", "wrong_event",
+                         "wrong_workflow", "wrong_branch", "wrong_pr", "old_run", "other_pending", "review"):
+            with self.subTest(scenario=scenario):
+                self.write_state(merge_immediately=True, checks=scenario)
+                result = self.invoke()
+                self.assert_success(result)
+                self.assertIn("PENDING", result.stdout)
+                self.assertFalse(self.calls("merge"))
+                self.assertEqual(self.rev(self.origin, "master"), self.initial_master)
+                self.assertEqual(self.rev(self.mirror, "master"), self.initial_master)
+        candidate = self.rev(self.origin, BRANCH)
+        self.write_state(checks="green")
         result = self.invoke()
         self.assert_success(result)
         self.assertIn("MERGED", result.stdout)
+        self.assertEqual(len(self.calls("create")), 1)
         calls = self.calls("merge")
-        self.assertEqual(len(calls), 2)
-        self.assertIn("--auto", calls[0])
-        self.assertNotIn("--auto", calls[1])
-        candidate = self.rev(self.origin, BRANCH)
-        for call in calls:
-            self.assertIn("--merge", call)
-            self.assertEqual(call[call.index("--match-head-commit") + 1], candidate)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("--auto", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--match-head-commit") + 1], candidate)
         approved = self.rev(self.origin, "master")
         self.assertNotEqual(approved, candidate)
         self.assertEqual(self.rev(self.mirror, "master"), approved)
         self.assertEqual(self.rev(self.app, f"{approved}:data/polygon"), self.target)
         self.assertFalse(self.state()["open"])
+
+    def test_slow_build_merges_same_pr_within_daily_invocation(self) -> None:
+        """A low-frequency second read can publish today's exact head before replacement."""
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "2"
+        self.write_state(merge_immediately=True, checks="delayed")
+        result = self.invoke()
+        self.assert_success(result)
+        self.assertIn("MERGED", result.stdout)
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180"])
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("merge")), 1)
+        approved = self.rev(self.origin, "master")
+        self.assertEqual(self.rev(self.app, f"{approved}:data/polygon"), self.target)
+        self.assertEqual(self.rev(self.mirror, "master"), approved)
+
+    def replay_check_reads(self, *reads: tuple[str, str, bool]) -> Path:
+        """Replay GraphQL JSON through the publisher's jq projection, including partial error output."""
+        if not shutil.which("jq", path=self.env["PATH"]):
+            self.skipTest("Replaying GitHub's jq projection requires the jq test tool")
+        directory = self.base / "graphql-replay"
+        directory.mkdir()
+        self.env["MOCK_GRAPHQL_REPLAY"] = str(directory)
+        for index, (head, commit, success) in enumerate(reads):
+            build = {
+                "__typename": "CheckRun",
+                "name": "build-test",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "checkSuite": {
+                    "app": {"slug": "github-actions"},
+                    "branch": {"name": BRANCH},
+                    "workflowRun": {
+                        "event": "pull_request",
+                        "createdAt": "2000-01-01T00:00:01Z",
+                        "file": {"path": ".github/workflows/ci.yml"},
+                    },
+                    "matchingPullRequests": {"nodes": [{"number": 1}]},
+                },
+            }
+            contexts = {"nodes": [build], "pageInfo": {"hasNextPage": False}}
+            row = {"oid": commit, "statusCheckRollup": {"contexts": contexts}}
+            pull = {
+                "number": 1,
+                "headRefOid": head,
+                "baseRefName": "master",
+                "headRefName": BRANCH,
+                "state": "OPEN",
+                "createdAt": "2000-01-01T00:00:00Z",
+                "mergeStateStatus": "CLEAN",
+                "isCrossRepository": False,
+                "body": PR_MARKER,
+                "commits": {"nodes": [{"commit": row}]},
+            }
+            name = f"{index:02d}-{'ok' if success else 'error'}.json"
+            (directory / name).write_text(json.dumps({"data": {"repository": {"pullRequest": pull}}}))
+        return directory
+
+    def test_pushed_pr_waits_for_both_old_head_and_lagging_last_commit(self) -> None:
+        """Green evidence from the verified pre-push commit cannot approve a newly pushed head."""
+        self.write_state(checks="absent", merge_immediately=True)
+        self.assert_success(self.invoke())
+        old = self.rev(self.origin, BRANCH)
+        target = self.advance_child()
+        current = "CURRENT_TEST_HEAD"
+        replay = self.replay_check_reads((old, old, True), (current, old, True), (current, current, True))
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "3"
+        self.assert_success(self.invoke())
+        self.assertEqual(list(replay.iterdir()), [])
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180", "180"])
+        self.assertEqual(len(self.calls("merge")), 1)
+        new = self.rev(self.origin, BRANCH)
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.calls("merge")[0][-1], new)
+        self.assertEqual(self.rev(self.origin, "master:data/polygon"), target)
+
+    def test_unrelated_sha_during_pr_update_is_not_retryable(self) -> None:
+        """A third SHA alongside the known prior head fails before any stale green check is used."""
+        self.write_state(checks="absent", merge_immediately=True)
+        self.assert_success(self.invoke())
+        old = self.rev(self.origin, BRANCH)
+        self.advance_child()
+        self.replay_check_reads((old, "a" * 40, True))
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "3"
+        self.assert_first_failure(self.invoke())
+        self.assertFalse((self.base / "poll-waits").exists())
+        self.assertFalse(self.calls("merge"))
+
+    def test_transient_graphql_read_retries_without_using_its_partial_result(self) -> None:
+        """A transport failure can include usable-looking output; only the next successful read counts."""
+        current = "CURRENT_TEST_HEAD"
+        self.replay_check_reads((current, current, False), (current, current, True))
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "2"
+        self.write_state(merge_immediately=True)
+        self.assert_success(self.invoke())
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180"])
+        self.assertEqual(len(self.calls("merge")), 1)
+        self.assertEqual(self.rev(self.origin, "master:data/polygon"), self.target)
+
+    def test_repeated_unreadable_checks_alert_before_consuming_all_ci_polls(self) -> None:
+        """Three consecutive read failures alert even with further CI attempts available."""
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "8"
+        self.write_state(fail_operation="graphql", merge_immediately=True)
+        result = self.invoke()
+        self.assert_first_failure(result)
+        self.assertIn("3 consecutive failed reads", result.stderr)
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180", "180"])
+        self.assertFalse(self.calls("merge"))
+
+    def test_unreadable_final_attempt_alerts_after_valid_propagation_wait(self) -> None:
+        """The bounded run cannot silently convert its last failed read into a healthy pending result."""
+        self.write_state(checks="absent", merge_immediately=True)
+        self.assert_success(self.invoke())
+        old = self.rev(self.origin, BRANCH)
+        self.advance_child()
+        current = "CURRENT_TEST_HEAD"
+        self.replay_check_reads((old, old, True), (current, current, False))
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "2"
+        result = self.invoke()
+        self.assert_first_failure(result)
+        self.assertIn("attempt 2/2", result.stderr)
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180"])
+        self.assertFalse(self.calls("merge"))
+
+    def test_timeout_disarms_existing_request_and_keeps_master_pending(self) -> None:
+        """A PR queued by the former publisher cannot auto-merge while the new head waits."""
+        self.write_state(checks="absent", merge_immediately=True)
+        self.assert_success(self.invoke())
+        self.write_state(auto=True)
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "2"
+        result = self.invoke()
+        self.assert_success(result)
+        self.assertIn("PENDING", result.stdout)
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180"])
+        self.assertEqual(len(self.calls("merge")), 1)
+        self.assertIn("--disable-auto", self.calls("merge")[0])
+        self.assertEqual(self.rev(self.mirror, "master"), self.initial_master)
+        self.assertEqual(self.rev(self.origin, "master"), self.initial_master)
+
+    def test_unsuccessful_or_stale_checks_fail_without_merging(self) -> None:
+        """Terminal failures, unsuccessful required builds and stale evidence are reported."""
+        for number, scenario in enumerate(("FAILURE", "SKIPPED", "other_failed", "stale", "retargeted"), 1):
+            with self.subTest(scenario=scenario):
+                self.write_state(merge_immediately=True, checks=scenario)
+                result = self.invoke()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("gitlink: FAILED", result.stderr)
+                self.assertEqual(self.counter.read_text().strip(), str(number))
+                self.assertFalse(self.calls("merge"))
+                self.assertEqual(self.rev(self.origin, "master"), self.initial_master)
+                self.assertEqual(self.rev(self.mirror, "master"), self.initial_master)
 
     def test_concurrent_branch_advance_is_not_overwritten(self) -> None:
         """A normal push fails safely if another actor advances the branch after fetch."""

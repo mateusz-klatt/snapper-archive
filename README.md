@@ -156,14 +156,13 @@ The standalone publisher uses the existing `SNAPPER_APP_ROOT`,
 `SNAPPER_ARCHIVE_ROOT` and `SNAPPER_GITLINK_REMOTES` configuration. It introduces
 no new required environment settings. The cron user must have GitHub CLI (`gh`)
 in its normal path and an authenticated account that may create branches and
-pull requests in the application's canonical `origin` repository. GitHub
-repository auto-merge must be enabled. Branch protection, required checks and
-reviews continue to apply; the script neither approves its own PR nor uses an
-administrator bypass.
+pull requests and read Actions check results in the application's canonical
+`origin` repository. GitHub branch protection and required reviews apply.
 
-Every GitHub PR operation is explicitly bound with `--repo` to the canonical
+Every GitHub PR command is explicitly bound with `--repo` to the canonical
 `github.com/owner/repository` identity parsed from the raw Git
-`remote.origin.url`. Git's transport rewrites do not change that logical identity.
+`remote.origin.url`. The GraphQL check query uses that same host, owner and repository.
+Git's transport rewrites do not change that logical identity.
 The helper ignores `gh repo set-default`, `GH_REPO` and `GH_HOST`. It supports
 GitHub.com SCP-style SSH URLs, `ssh://git@github.com/` URLs and HTTPS URLs.
 HTTPS user information, query strings and fragments are discarded in shell
@@ -187,11 +186,19 @@ Publication follows these rules:
   master and previous automation head when necessary. Pushes are ordinary fast
   forwards. Unknown history, non-gitlink changes and concurrent branch advances
   fail safely instead of being overwritten.
-- One managed PR is reused. Auto-merge is requested with `--merge` and an exact
-  expected head commit. If enabling auto-merge is rejected, it tries an ordinary
-  merge with the identical expected head; GitHub still enforces its rules.
-  A `PENDING` log means GitHub requirements still need to
-  complete; it does not mean the pointer is published. The pending-state stamp
+- One managed PR is reused. Its exact head must have a successful GitHub Actions
+  `build-test` from the pull-request run of `.github/workflows/ci.yml`. Missing or
+  unfinished checks and outstanding merge requirements are rechecked every
+  three minutes. The default 26 attempts give the daily build 75 minutes.
+  `SNAPPER_GITLINK_CHECK_ATTEMPTS=1` makes a single observation. At timeout the
+  PR stays `PENDING` and a later invocation can resume it. Failed checks are
+  reported immediately. After a branch update, the publisher waits if GitHub
+  still shows the verified previous head of that PR. A competing SHA fails
+  immediately. Each check read has a 45-second timeout. Three consecutive API
+  read failures, or an unreadable final attempt, trigger the existing alert.
+  Once the head
+  is eligible, the publisher requests an ordinary merge fenced to that commit.
+  The pending-state stamp
   retains the PR's first observed queue time across updates and logs a reminder
   after a day. Inspect a persistently pending PR's checks and reviews. `MERGED` means a subsequent canonical fetch
   contains the selected pointer; `CURRENT` means it already did. A stale managed
