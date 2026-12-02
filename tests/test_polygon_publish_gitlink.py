@@ -103,6 +103,14 @@ def main() -> int:
         if not state["open"] or f'number={state["number"]}' not in args:
             return 15
         head = git(origin, "rev-parse", branch)
+        replay = os.environ.get("MOCK_GRAPHQL_REPLAY")
+        if replay:
+            response = sorted(Path(replay).glob("*.json"))[0]
+            body = response.read_text().replace("CURRENT_TEST_HEAD", head)
+            response.unlink()
+            projection = args[args.index("--jq") + 1]
+            subprocess.run(["jq", "-r", projection], input=body, text=True, check=True)
+            return 1 if response.stem.endswith("-error") else 0
         scenario = state.get("checks", "green")
         observed = "0"*40 if scenario == "stale" else head
         merge_state = "BLOCKED" if scenario == "review" else "CLEAN"
@@ -989,6 +997,114 @@ class PublisherTests(unittest.TestCase):
         approved = self.rev(self.origin, "master")
         self.assertEqual(self.rev(self.app, f"{approved}:data/polygon"), self.target)
         self.assertEqual(self.rev(self.mirror, "master"), approved)
+
+    def replay_check_reads(self, *reads: tuple[str, str, bool]) -> Path:
+        """Replay GraphQL JSON through the publisher's jq projection, including partial error output."""
+        if not shutil.which("jq", path=self.env["PATH"]):
+            self.skipTest("Replaying GitHub's jq projection requires the jq test tool")
+        directory = self.base / "graphql-replay"
+        directory.mkdir()
+        self.env["MOCK_GRAPHQL_REPLAY"] = str(directory)
+        for index, (head, commit, success) in enumerate(reads):
+            build = {
+                "__typename": "CheckRun",
+                "name": "build-test",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "checkSuite": {
+                    "app": {"slug": "github-actions"},
+                    "branch": {"name": BRANCH},
+                    "workflowRun": {
+                        "event": "pull_request",
+                        "createdAt": "2000-01-01T00:00:01Z",
+                        "file": {"path": ".github/workflows/ci.yml"},
+                    },
+                    "matchingPullRequests": {"nodes": [{"number": 1}]},
+                },
+            }
+            contexts = {"nodes": [build], "pageInfo": {"hasNextPage": False}}
+            row = {"oid": commit, "statusCheckRollup": {"contexts": contexts}}
+            pull = {
+                "number": 1,
+                "headRefOid": head,
+                "baseRefName": "master",
+                "headRefName": BRANCH,
+                "state": "OPEN",
+                "createdAt": "2000-01-01T00:00:00Z",
+                "mergeStateStatus": "CLEAN",
+                "isCrossRepository": False,
+                "body": PR_MARKER,
+                "commits": {"nodes": [{"commit": row}]},
+            }
+            name = f"{index:02d}-{'ok' if success else 'error'}.json"
+            (directory / name).write_text(json.dumps({"data": {"repository": {"pullRequest": pull}}}))
+        return directory
+
+    def test_pushed_pr_waits_for_both_old_head_and_lagging_last_commit(self) -> None:
+        """Green evidence from the verified pre-push commit cannot approve a newly pushed head."""
+        self.write_state(checks="absent", merge_immediately=True)
+        self.assert_success(self.invoke())
+        old = self.rev(self.origin, BRANCH)
+        target = self.advance_child()
+        current = "CURRENT_TEST_HEAD"
+        replay = self.replay_check_reads((old, old, True), (current, old, True), (current, current, True))
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "3"
+        self.assert_success(self.invoke())
+        self.assertEqual(list(replay.iterdir()), [])
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180", "180"])
+        self.assertEqual(len(self.calls("merge")), 1)
+        new = self.rev(self.origin, BRANCH)
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.calls("merge")[0][-1], new)
+        self.assertEqual(self.rev(self.origin, "master:data/polygon"), target)
+
+    def test_unrelated_sha_during_pr_update_is_not_retryable(self) -> None:
+        """A third SHA alongside the known prior head fails before any stale green check is used."""
+        self.write_state(checks="absent", merge_immediately=True)
+        self.assert_success(self.invoke())
+        old = self.rev(self.origin, BRANCH)
+        self.advance_child()
+        self.replay_check_reads((old, "a" * 40, True))
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "3"
+        self.assert_first_failure(self.invoke())
+        self.assertFalse((self.base / "poll-waits").exists())
+        self.assertFalse(self.calls("merge"))
+
+    def test_transient_graphql_read_retries_without_using_its_partial_result(self) -> None:
+        """A transport failure can include usable-looking output; only the next successful read counts."""
+        current = "CURRENT_TEST_HEAD"
+        self.replay_check_reads((current, current, False), (current, current, True))
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "2"
+        self.write_state(merge_immediately=True)
+        self.assert_success(self.invoke())
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180"])
+        self.assertEqual(len(self.calls("merge")), 1)
+        self.assertEqual(self.rev(self.origin, "master:data/polygon"), self.target)
+
+    def test_repeated_unreadable_checks_alert_before_consuming_all_ci_polls(self) -> None:
+        """Three consecutive read failures alert even with further CI attempts available."""
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "8"
+        self.write_state(fail_operation="graphql", merge_immediately=True)
+        result = self.invoke()
+        self.assert_first_failure(result)
+        self.assertIn("3 consecutive failed reads", result.stderr)
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180", "180"])
+        self.assertFalse(self.calls("merge"))
+
+    def test_unreadable_final_attempt_alerts_after_valid_propagation_wait(self) -> None:
+        """The bounded run cannot silently convert its last failed read into a healthy pending result."""
+        self.write_state(checks="absent", merge_immediately=True)
+        self.assert_success(self.invoke())
+        old = self.rev(self.origin, BRANCH)
+        self.advance_child()
+        current = "CURRENT_TEST_HEAD"
+        self.replay_check_reads((old, old, True), (current, current, False))
+        self.env["SNAPPER_GITLINK_CHECK_ATTEMPTS"] = "2"
+        result = self.invoke()
+        self.assert_first_failure(result)
+        self.assertIn("attempt 2/2", result.stderr)
+        self.assertEqual((self.base / "poll-waits").read_text().splitlines(), ["180"])
+        self.assertFalse(self.calls("merge"))
 
     def test_timeout_disarms_existing_request_and_keeps_master_pending(self) -> None:
         """A PR queued by the former publisher cannot auto-merge while the new head waits."""

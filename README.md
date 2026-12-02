@@ -192,7 +192,11 @@ Publication follows these rules:
   three minutes. The default 26 attempts give the daily build 75 minutes.
   `SNAPPER_GITLINK_CHECK_ATTEMPTS=1` makes a single observation. At timeout the
   PR stays `PENDING` and a later invocation can resume it. Failed checks are
-  reported immediately. Once the head
+  reported immediately. After a branch update, the publisher waits if GitHub
+  still shows the verified previous head of that PR. A competing SHA fails
+  immediately. Each check read has a 45-second timeout. Three consecutive API
+  read failures, or an unreadable final attempt, trigger the existing alert.
+  Once the head
   is eligible, the publisher requests an ordinary merge fenced to that commit.
   The pending-state stamp
   retains the PR's first observed queue time across updates and logs a reminder

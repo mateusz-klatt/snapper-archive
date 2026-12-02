@@ -69,6 +69,7 @@ fi
 [[ -n "$REPO" && -d "$REPO" ]] || failure 'SNAPPER_APP_ROOT must name the application checkout'
 [[ -n "$REMOTES" ]] || failure 'SNAPPER_GITLINK_REMOTES must name the existing remotes'
 command -v gh >/dev/null 2>&1 || failure 'GitHub CLI is required'
+command -v timeout >/dev/null 2>&1 || failure 'timeout is required to bound GitHub reads'
 [[ "$CHECK_ATTEMPTS" =~ ^([1-9]|[1-9][0-9])$ ]] || failure 'check attempts must be between 1 and 99'
 RUN_DIR=$(mktemp -d "$ROOT/.polygon-gitlink.XXXXXX") || failure 'cannot create publication workspace'
 REF_ROOT="refs/snapper-polygon-publish/run-$BASHPID-$RANDOM"
@@ -218,12 +219,13 @@ publish_branch() {
 }
 
 inspect_checks() {
+  local previous_head=$1
   local project=${GH_REPOSITORY#github.com/} kind number head commit state created merge_state more base_ref head_ref managed
   local name status conclusion app event workflow branch started matching_pr required=0 pending=0
   CHECK_VERDICT=pending
   # Read the PR and the rollup on its last commit together. The app and workflow
   # file distinguish our build from a status or another integration with its name.
-  gh api graphql --hostname github.com -f owner="${project%/*}" -f repo="${project#*/}" -F number="$PR_NUMBER" \
+  if ! timeout -k 5s 45s gh api graphql --hostname github.com -f owner="${project%/*}" -f repo="${project#*/}" -F number="$PR_NUMBER" \
     -f query='query($owner:String!,$repo:String!,$number:Int!) {
       repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
         number state createdAt baseRefName headRefName headRefOid isCrossRepository body mergeStateStatus
@@ -243,13 +245,24 @@ inspect_checks() {
         .checkSuite.app.slug // "-",.checkSuite.workflowRun.event // "-",.checkSuite.workflowRun.file.path // "-",
         .checkSuite.branch.name // "-",.checkSuite.workflowRun.createdAt // "-",
         ([.checkSuite.matchingPullRequests.nodes[]?.number | tostring] | join(","))] | @tsv)' \
-    </dev/null >"$RUN_DIR/checks" 2>/dev/null || failure 'cannot inspect pull-request checks'
+    </dev/null >"$RUN_DIR/checks" 2>/dev/null; then
+    CHECK_VERDICT=read_error
+    return 0
+  fi
   {
     IFS=$'\t' read -r kind number head commit state created merge_state more base_ref head_ref managed \
       || failure 'missing pull-request check response'
-    [[ "$kind" = PR && "$number" = "$PR_NUMBER" && "$head" = "$NEW_HEAD" && "$commit" = "$NEW_HEAD" \
-       && "$base_ref" = master && "$head_ref" = "$BRANCH" && "$managed" = true ]] \
-      || failure 'pull-request checks do not match the selected head'
+    [[ "$kind" = PR && "$number" = "$PR_NUMBER" && "$base_ref" = master && "$head_ref" = "$BRANCH" && "$managed" = true ]] \
+      || failure 'pull-request checks do not match the managed pull request'
+    if [[ "$head" != "$NEW_HEAD" || "$commit" != "$NEW_HEAD" ]]; then
+      # The PR head and its last commit can become visible in separate reads
+      # after our fast-forward. Neither old result can authorize a merge.
+      if [[ "$state" = OPEN && -n "$previous_head" && ( "$head" = "$previous_head" || "$head" = "$NEW_HEAD" ) \
+            && ( "$commit" = "$previous_head" || "$commit" = "$NEW_HEAD" ) ]]; then
+        return 0
+      fi
+      failure 'pull-request checks do not match the selected head'
+    fi
     [[ "$more" = false ]] || failure 'incomplete pull-request check rollup'
     if [[ "$state" = MERGED ]]; then CHECK_VERDICT=merged; return; fi
     [[ "$state" = OPEN ]] || failure 'managed pull request was closed before merging'
@@ -283,6 +296,9 @@ inspect_checks() {
 }
 
 queue_pr() {
+  # fetch_automation verified this head against origin before publish_branch
+  # updated the open PR. A newly created PR has no trusted previous head.
+  local previous_head=$PR_HEAD attempt read_failures=0
   if [[ -z "$PR_NUMBER" ]]; then
     printf '%s\n\n%s\n%s\n' "$PR_MARKER" \
       'Update only data/polygon to its published origin/master snapshot.' \
@@ -295,9 +311,16 @@ queue_pr() {
   fi
   # Tomorrow's daily snapshot usually supersedes this one. Give this PR's
   # 60-minute Actions build time to finish, then leave a slow PR for re-entry.
-  local attempt
   for ((attempt=1; attempt<=CHECK_ATTEMPTS; attempt++)); do
-    inspect_checks
+    inspect_checks "$previous_head"
+    if [[ "$CHECK_VERDICT" = read_error ]]; then
+      read_failures=$((read_failures + 1))
+      if (( read_failures >= 3 || attempt == CHECK_ATTEMPTS )); then
+        failure "cannot inspect pull-request checks ($read_failures consecutive failed reads, attempt $attempt/$CHECK_ATTEMPTS)"
+      fi
+    else
+      read_failures=0
+    fi
     case "$CHECK_VERDICT" in
       merged) return ;;
       ready)
