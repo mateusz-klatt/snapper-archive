@@ -119,3 +119,30 @@ jobs:
             exit 0
           fi
           gh pr merge "$pr" --squash --match-head-commit "$HEAD_SHA"
+
+          merged=$(gh api "repos/$GH_REPO/pulls/$pr")
+          jq -e --arg repo "$GH_REPO" --arg branch "$HEAD_BRANCH" --arg head "$HEAD_SHA" '
+            .merged == true and .head.repo.full_name == $repo
+            and .head.ref == $branch and .head.sha == $head
+          ' <<< "$merged" >/dev/null
+
+          dependents=$(gh api --paginate --method GET "repos/$GH_REPO/pulls" \
+            -f state=open -f "base=$HEAD_BRANCH" -F per_page=100 | jq -s 'map(length) | add')
+          if [[ "$dependents" != 0 ]]; then
+            printf '%s\n' 'Keeping the source branch because an open pull request targets it.'
+            exit 0
+          fi
+
+          source_ref="refs/heads/$HEAD_BRANCH"
+          git check-ref-format "$source_ref"
+          remote="https://github.com/$GH_REPO.git"
+          auth_git=(git -c credential.helper= -c 'credential.helper=!gh auth git-credential')
+          published_ref=$("${auth_git[@]}" ls-remote --refs "$remote" "$source_ref")
+          if [[ -z "$published_ref" ]]; then
+            printf '%s\n' 'The source branch was already deleted.'
+            exit 0
+          fi
+
+          scratch=$(mktemp -d "$RUNNER_TEMP/dependabot-refs.XXXXXXXX")
+          git init --quiet "$scratch"
+          "${auth_git[@]}" -C "$scratch" push --force-with-lease="$source_ref:$HEAD_SHA" "$remote" ":$source_ref"
