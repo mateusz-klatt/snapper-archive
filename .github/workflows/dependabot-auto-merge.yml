@@ -1,0 +1,46 @@
+name: dependabot-auto-merge
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+jobs:
+  auto-merge:
+    runs-on: ubuntu-latest
+    if: >-
+      ${{ github.event.pull_request.user.login == 'dependabot[bot]' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.ref == github.event.repository.default_branch &&
+          !github.event.pull_request.draft }}
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Verify the Dependabot update
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Queue the verified update behind native CI
+        if: steps.metadata.outputs.dependency-names != ''
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          branch=$(jq -rn --arg name "$BASE_BRANCH" '$name | @uri')
+          required=$(gh api "repos/$GH_REPO/rules/branches/$branch" --jq '
+            any(.[]; .type == "required_status_checks"
+              and .parameters.strict_required_status_checks_policy == true
+              and any(.parameters.required_status_checks[]?;
+                .context == "check-all" and .integration_id == 15368))
+          ')
+          if [[ "$required" != true ]]; then
+            printf '%s\n' 'The target branch must require up-to-date native CI.' >&2
+            exit 1
+          fi
+          gh pr merge "$PR_NUMBER" --auto --squash --match-head-commit "$HEAD_SHA"
