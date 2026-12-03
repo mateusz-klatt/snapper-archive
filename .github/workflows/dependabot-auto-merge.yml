@@ -127,9 +127,14 @@ jobs:
           ' <<< "$merged" >/dev/null
 
           dependents=$(gh api --paginate --method GET "repos/$GH_REPO/pulls" \
-            -f state=open -f "base=$HEAD_BRANCH" -F per_page=100 | jq -s 'map(length) | add')
+            -f state=open -F per_page=100 | jq -se --arg repo "$GH_REPO" --arg branch "$HEAD_BRANCH" '
+              if length > 0 and all(.[]; type == "array") then
+                [.[][] | select((.base.repo.full_name == $repo and .base.ref == $branch)
+                  or (.head.repo.full_name == $repo and .head.ref == $branch))] | length
+              else error("Expected one or more pages of open pull requests")
+              end')
           if [[ "$dependents" != 0 ]]; then
-            printf '%s\n' 'Keeping the source branch because an open pull request targets it.'
+            printf '%s\n' 'Keeping the source branch because an open pull request uses it.'
             exit 0
           fi
 
