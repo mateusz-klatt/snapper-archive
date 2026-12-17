@@ -127,7 +127,12 @@ For a day missing from `TRADES-MANIFEST.tsv`, the job calls
 Days already in the manifest go straight to verification. The job calls
 `purge-trades-day.sh` with
 `ALLOW_PRODUCTION_TRADES_PURGE=YES` for that invocation. The purge verifies
-the archive and counts the locked leaf before it drops the partition.
+the archive and counts the exact leaf under a SHARE lock, allowing readers
+while preventing changes to the count. It then tries to lock the parent and
+leaf exclusively without waiting. Contention rolls back the exclusive locks
+before each of up to two retries. The final phase has a separate five-second
+statement limit and a two-second idle transaction limit, while
+`PURGE_STATEMENT_TIMEOUT` bounds the count.
 
 A manifest row-count mismatch leaves the leaf in Postgres. The job logs the
 refusal and records the day in `.trades-horizon-retries` under the archive root.

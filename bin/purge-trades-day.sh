@@ -22,15 +22,13 @@ NEXT=$(date -u -d "$DAY + 1 day" +%F)
 
 ROOT=${SNAPPER_ARCHIVE_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}
 MANIFEST=${TRADES_MANIFEST:-"$ROOT/TRADES-MANIFEST.tsv"}
-# DETACH needs ACCESS EXCLUSIVE on the parent. Without a bound, a long reader of
-# trades would queue the DETACH and every feed insert behind it. Give up fast
-# instead; the caller retries the day later.
+# Bound implicit catalog and DDL lock waits. The explicit purge locks use NOWAIT.
 PURGE_LOCK_TIMEOUT=${PURGE_LOCK_TIMEOUT-3s}
 LOCK_FILE=${TRADES_LOCK_FILE:-"$ROOT/.trades-archive.lock"}
 SCHEMA=${TRADES_SCHEMA:-public}
 DB_URL_FILE=${SNAPPER_ENV_FILE:-}
-# All purge work runs in one DO statement. Allow 15 minutes for a multi-GB
-# leaf count and the DDL together, while lock_timeout bounds each lock wait.
+# Allow time for the exact count on a multi-GB leaf. The final DDL has its own
+# short statement budget because it holds the parent exclusively.
 PURGE_STATEMENT_TIMEOUT=${PURGE_STATEMENT_TIMEOUT:-15min}
 EXPLAIN_STATEMENT_TIMEOUT=${EXPLAIN_STATEMENT_TIMEOUT:-30s}
 
@@ -222,7 +220,7 @@ PARENT_STATE=$("${PSQL[@]}" -F $'\t' \
   -c "SET lock_timeout='$PURGE_LOCK_TIMEOUT'" \
   -c "SET statement_timeout='$EXPLAIN_STATEMENT_TIMEOUT'" \
   -c "
-SELECT parent.relkind,
+SELECT parent.oid, parent.relkind,
        EXISTS (
          SELECT 1
          FROM pg_catalog.pg_partitioned_table partitioned
@@ -248,7 +246,11 @@ WHERE parent_namespace.nspname = '$SCHEMA'
   echo "ABORT $DAY: trades relation is missing or ambiguous" >&2
   exit 1
 }
-IFS=$'\t' read -r PARENT_RELKIND PARTITION_KEY_OK <<<"$PARENT_STATE"
+IFS=$'\t' read -r PARENT_OID PARENT_RELKIND PARTITION_KEY_OK <<<"$PARENT_STATE"
+[[ "$PARENT_OID" =~ ^[0-9]+$ ]] || {
+  echo "ABORT $DAY: invalid trades parent OID" >&2
+  exit 1
+}
 case "$PARENT_RELKIND" in
   r)
     echo "REFUSE $DAY: $SCHEMA.trades has no daily partitions" >&2
@@ -286,7 +288,8 @@ WITH children AS (
     ON child.oid = inheritance.inhrelid
   JOIN pg_catalog.pg_namespace child_namespace
     ON child_namespace.oid = child.relnamespace
-  WHERE parent_namespace.nspname = '$SCHEMA'
+  WHERE parent.oid = $PARENT_OID
+    AND parent_namespace.nspname = '$SCHEMA'
     AND parent.relname = 'trades'
 ), exact_partition AS (
   SELECT *
@@ -359,24 +362,29 @@ case "$PARTITION_STATE" in
     ;;
 esac
 
-# The count and catalog recheck must see commits made while waiting for locks.
-if ! "${PSQL[@]}" \
-  -c "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED" \
-  -c "SET statement_timeout='$PURGE_STATEMENT_TIMEOUT'" \
-  -c "SET lock_timeout='$PURGE_LOCK_TIMEOUT'" \
-  -c "SET TIME ZONE 'UTC'" \
+# Resolve the same OID in each phase. Qualified names and post-lock checks
+# prevent a concurrent replacement from rebinding a counted or locked table.
+LEAF_LOOKUP="
+  SELECT format('%I.%I', ns.nspname, child.relname) INTO STRICT leaf
+  FROM pg_catalog.pg_class child
+  JOIN pg_catalog.pg_namespace ns ON ns.oid = child.relnamespace
+  WHERE child.oid = $TARGET_OID;"
+
+# Keep the counted leaf immutable across both statements and across retries.
+# The separate statement timeout keeps the long count budget off the final DDL.
+if ! "${PSQL[@]}" -v VERBOSITY=verbose \
+  -c "BEGIN ISOLATION LEVEL READ COMMITTED" \
+  -c "SET LOCAL statement_timeout='$PURGE_STATEMENT_TIMEOUT'" \
+  -c "SET LOCAL lock_timeout='$PURGE_LOCK_TIMEOUT'" \
+  -c "SET LOCAL TIME ZONE 'UTC'" \
   -c "
 DO \$\$
 DECLARE
   leaf text;
   n bigint;
 BEGIN
-  SELECT format('%I.%I', ns.nspname, child.relname) INTO STRICT leaf
-  FROM pg_catalog.pg_class child
-  JOIN pg_catalog.pg_namespace ns ON ns.oid = child.relnamespace
-  WHERE child.oid = $TARGET_OID;
-
-  EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE', leaf);
+  $LEAF_LOOKUP
+  EXECUTE format('LOCK TABLE ONLY %s IN SHARE MODE NOWAIT', leaf);
   IF leaf::regclass::oid <> $TARGET_OID THEN
     RAISE EXCEPTION 'trades partition replaced before count';
   END IF;
@@ -385,10 +393,33 @@ BEGIN
   IF n <> $ROWS THEN
     RAISE EXCEPTION 'purge mismatch for $DAY: partition rows % vs manifest $ROWS', n;
   END IF;
+  RAISE NOTICE 'verified $DAY partition count: % rows', n;
+END
+\$\$;" \
+  -c "SET LOCAL statement_timeout='5s'" \
+  -c "SET LOCAL idle_in_transaction_session_timeout='2s'" \
+  -c "
+DO \$\$
+DECLARE
+  leaf text;
+BEGIN
+  $LEAF_LOOKUP
+  FOR attempt IN 1..3 LOOP
+    BEGIN
+      LOCK TABLE ONLY $RELATION IN ACCESS EXCLUSIVE MODE NOWAIT;
+      EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE NOWAIT', leaf);
+      EXIT;
+    EXCEPTION WHEN lock_not_available THEN
+      IF attempt = 3 THEN
+        RAISE;
+      END IF;
+      -- This subtransaction has rolled back both lock requests. The leaf
+      -- SHARE lock still protects the count, and the parent is free.
+      RAISE NOTICE 'purge contention for $DAY (attempt % of 3): %', attempt, SQLERRM;
+      PERFORM pg_sleep(attempt * 0.5);
+    END;
+  END LOOP;
 
-  -- Feed inserts into other days can proceed throughout the count above.
-  -- Take the parent lock only for the final catalog check and DDL.
-  LOCK TABLE ONLY $RELATION IN ACCESS EXCLUSIVE MODE;
   IF NOT EXISTS (
     SELECT 1
     FROM pg_catalog.pg_partitioned_table partitioned
@@ -399,7 +430,9 @@ BEGIN
       ON inheritance.inhparent = partitioned.partrelid
     JOIN pg_catalog.pg_class child
       ON child.oid = inheritance.inhrelid
-    WHERE partitioned.partrelid = '$RELATION'::regclass
+    WHERE partitioned.partrelid = $PARENT_OID
+      AND partitioned.partrelid = '$RELATION'::regclass
+      AND child.oid = leaf::regclass::oid
       AND partitioned.partstrat = 'r'
       AND partitioned.partnatts = 1
       AND partitioned.partexprs IS NULL
@@ -419,10 +452,10 @@ BEGIN
 
   EXECUTE format('ALTER TABLE %I.%I DETACH PARTITION %s', '$SCHEMA', 'trades', leaf);
   EXECUTE format('DROP TABLE %s', leaf);
-  RAISE NOTICE 'purged $DAY via partition: % rows', n;
 END
-\$\$;"; then
-  echo "REFUSE $DAY: partition purge transaction did not commit" >&2
+\$\$;" \
+  -c "COMMIT"; then
+  echo "REFUSE $DAY: partition purge commit was not confirmed" >&2
   exit 1
 fi
 
