@@ -5,7 +5,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parents[1] / "bin"
@@ -39,7 +41,8 @@ class TradesGuardTest(unittest.TestCase):
     def setUpClass(cls):
         if os.getuid() == 0 or not all(shutil.which(tool) for tool in ("pg_config", "zstd")):
             raise unittest.SkipTest("local PostgreSQL server tools, zstd and a non-root user required")
-        pg = Path(subprocess.check_output(["pg_config", "--bindir"], text=True).strip())
+        cls.pg_env = {"PATH": os.defpath, "LC_ALL": "C", "TZ": "UTC"}
+        pg = Path(subprocess.check_output(["pg_config", "--bindir"], text=True, env=cls.pg_env).strip())
         if not (pg / "initdb").is_file():
             raise unittest.SkipTest("local PostgreSQL server tools required")
         temp = tempfile.TemporaryDirectory()
@@ -49,16 +52,28 @@ class TradesGuardTest(unittest.TestCase):
         cls.psql = [pg / "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", cls.cluster,
                     "-p", "54832", "-U", "archive_test", "-d", "postgres"]
         subprocess.run([pg / "initdb", "-A", "trust", "-U", "archive_test", "-D", data],
-                       stdout=subprocess.DEVNULL, check=True)
+                       stdout=subprocess.DEVNULL, check=True, env=cls.pg_env)
         ctl = [pg / "pg_ctl", "-D", data, "-w"]
         subprocess.run([*ctl, "-l", cls.cluster / "server.log", "-o",
                         f"-c listen_addresses='' -k '{cls.cluster}' -p 54832 -c timezone=UTC -c log_statement=all", "start"],
-                       stdout=subprocess.DEVNULL, check=True)
+                       stdout=subprocess.DEVNULL, check=True, env=cls.pg_env)
         cls.addClassCleanup(subprocess.run, [*ctl, "-m", "immediate", "stop"],
-                            stdout=subprocess.DEVNULL, check=True)
+                            stdout=subprocess.DEVNULL, check=True, env=cls.pg_env)
 
     def sql(self, query):
-        return subprocess.check_output([*self.psql, "-c", query], text=True).strip()
+        return subprocess.check_output([*self.psql, "-c", query], text=True, env=self.pg_env).strip()
+
+    @contextmanager
+    def held_read(self, table):
+        with subprocess.Popen(self.psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, env=self.pg_env) as locker:
+            try:
+                locker.stdin.write(f"BEGIN; LOCK ONLY {table} IN ACCESS SHARE MODE; SELECT 'ready';\n")
+                locker.stdin.flush()
+                self.assertEqual(locker.stdout.readline().strip(), "ready")
+                yield
+            finally:
+                locker.stdin.close()
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -124,29 +139,94 @@ class TradesGuardTest(unittest.TestCase):
         rows = csv.DictReader(subprocess.check_output(["zstdcat", archive], text=True).splitlines())
         self.assertEqual([r["id"] for r in rows], ["1", "2"])
         self.sql(f"INSERT INTO trades (executed_at, id) VALUES ('{DAY}', 3)")
-        with subprocess.Popen(self.psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              text=True) as locker:
-            try:
-                locker.stdin.write("BEGIN; LOCK ONLY trades IN ACCESS SHARE MODE; SELECT 'ready';\n")
-                locker.stdin.flush()
-                self.assertEqual(locker.stdout.readline().strip(), "ready")
-                mismatch = self.script("purge")
-                self.assertNotEqual(mismatch.returncode, 0)
-                self.assertIn("purge mismatch", mismatch.stderr)
-                self.sql(f"DELETE FROM {LEAF} WHERE id = 3")
-                blocked = self.script("purge")
-                self.assertNotEqual(blocked.returncode, 0)
-                self.assertIn("lock timeout", blocked.stderr)
-                self.env.update(PURGE_STATEMENT_TIMEOUT="100ms", PURGE_LOCK_TIMEOUT="3s")
-                capped = self.script("purge")
-                self.assertNotEqual(capped.returncode, 0)
-                self.assertIn("statement timeout", capped.stderr)
-                del self.env["PURGE_STATEMENT_TIMEOUT"]
-                self.assertEqual(self.sql(f"SELECT count(*) FROM {LEAF}"), "2")
-            finally:
-                locker.stdin.close()
+        with self.held_read("trades"):
+            mismatch = self.script("purge")
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("purge mismatch", mismatch.stderr)
+            self.assertNotIn("purge contention", mismatch.stderr)
+
+            self.sql(f"DELETE FROM {LEAF} WHERE id = 3")
+            blocked = self.script("purge")
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("55P03", blocked.stderr)
+            self.assertEqual(blocked.stderr.count("purge contention"), 2)
+            self.assertNotIn("PURGED", blocked.stdout)
+            self.assertEqual(self.sql(f"SELECT count(*) FROM {LEAF}"), "2")
         result = self.script("purge")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.sql(f"SELECT to_regclass('{LEAF}') IS NULL"), "t")
+
+    @staticmethod
+    def stop_purge(purge):
+        if purge.poll() is None:
+            purge.kill()
+        purge.communicate(timeout=10)
+
+    def test_purge_releases_parent_while_retrying_a_direct_leaf_reader(self):
+        exported = self.script("export")
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        app_name = "archive-purge-leaf-reader-test"
+        with self.held_read(LEAF):
+            purge = subprocess.Popen(["bash", BIN / "purge-trades-day.sh", DAY],
+                                     env={**self.env, "PGAPPNAME": app_name},
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(self.stop_purge, purge)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                receipt = self.sql(f"""
+                    SELECT
+                        count(*) FILTER (WHERE locks.relation = '{LEAF}'::regclass
+                            AND locks.mode = 'ShareLock' AND locks.granted),
+                        count(*) FILTER (WHERE locks.relation IN ('trades'::regclass, '{LEAF}'::regclass)
+                            AND locks.mode = 'AccessExclusiveLock')
+                    FROM pg_stat_activity activity JOIN pg_locks locks USING (pid)
+                    WHERE activity.application_name = '{app_name}'
+                      AND activity.wait_event = 'PgSleep'
+                """)
+                if receipt == "1|0":
+                    break
+                self.assertIsNone(purge.poll(), "purge exited before the contention witness")
+                time.sleep(0.02)
+            else:
+                self.fail("no retry observed with the leaf SHARE lock and no exclusive lock")
+
+            self.assertEqual(self.sql(f"""
+                BEGIN;
+                SET LOCAL lock_timeout='150ms';
+                LOCK ONLY trades IN ACCESS SHARE MODE;
+                SELECT count(*) FROM trades WHERE executed_at = '{DAY}';
+                COMMIT;
+            """), "2")
+
+        stdout, stderr = purge.communicate(timeout=10)
+        self.assertEqual(purge.returncode, 0, stderr)
+        self.assertEqual(stderr.count(f"verified {DAY} partition count: 2 rows"), 1)
+        self.assertIn(f"purge contention for {DAY}", stderr)
+        self.assertIn(f"PURGED {DAY} rows=2", stdout)
+        self.assertEqual(self.sql(f"SELECT to_regclass('{LEAF}') IS NULL"), "t")
+
+    def test_purge_refuses_empty_leaf_if_manifest_has_rows(self):
+        exported = self.script("export")
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.sql(f"DELETE FROM {LEAF}")
+        result = self.script("purge")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("partition rows 0 vs manifest 2", result.stderr)
+        self.assertEqual(self.sql(f"SELECT to_regclass('{LEAF}') IS NOT NULL"), "t")
+
+    def test_purge_requires_empty_leaf_to_match_an_empty_manifest(self):
+        self.sql(f"DELETE FROM {LEAF}")
+        exported = self.script("export")
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        self.sql(f"INSERT INTO {LEAF} (executed_at, id) VALUES ('{DAY}', 1)")
+        mismatch = self.script("purge")
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("partition rows 1 vs manifest 0", mismatch.stderr)
+        self.assertEqual(self.sql(f"SELECT count(*) FROM {LEAF}"), "1")
+        self.sql(f"DELETE FROM {LEAF}")
+        result = self.script("purge")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"PURGED {DAY} rows=0", result.stdout)
         self.assertEqual(self.sql(f"SELECT to_regclass('{LEAF}') IS NULL"), "t")
 
     def test_export_refuses_replacement(self):
