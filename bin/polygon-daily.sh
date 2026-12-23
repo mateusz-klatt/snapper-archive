@@ -241,7 +241,10 @@ if cd "$REPO/data/polygon"; then
     COMMITTED=""
     # --no-verify: this unattended snapshot commit must not be blocked by
     # interactive pre-commit hooks such as the Iris cooperative guard.
-    if [ "$TARGET" \> "$LAST" ]; then
+    # Only a subject like "2026-12" names a month. Any other last commit, such as a merged
+    # pull request, stays as it is and gets a new monthly commit on top. Compared as text,
+    # "Merge ..." sorts after every year, so the month would never start anew.
+    if [[ ! $LAST =~ ^[0-9]{4}-[0-9]{2}$ ]] || [ "$TARGET" \> "$LAST" ]; then
       PUSH_ARGS=""
       git commit --no-verify -q -m "$TARGET" && COMMITTED="new $TARGET snapshot"
     else
