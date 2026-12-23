@@ -24,6 +24,9 @@ ROOT=${SNAPPER_ARCHIVE_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && p
 MANIFEST=${TRADES_MANIFEST:-"$ROOT/TRADES-MANIFEST.tsv"}
 # Bound implicit catalog and DDL lock waits. The explicit purge locks use NOWAIT.
 PURGE_LOCK_TIMEOUT=${PURGE_LOCK_TIMEOUT-3s}
+# How long to look for a moment in which nobody uses the parent. Every insert
+# and every reader holds a lock on it, some of them for more than ten seconds.
+PURGE_LOCK_WINDOW_S=${PURGE_LOCK_WINDOW_S-30}
 LOCK_FILE=${TRADES_LOCK_FILE:-"$ROOT/.trades-archive.lock"}
 SCHEMA=${TRADES_SCHEMA:-public}
 DB_URL_FILE=${SNAPPER_ENV_FILE:-}
@@ -38,6 +41,10 @@ EXPLAIN_STATEMENT_TIMEOUT=${EXPLAIN_STATEMENT_TIMEOUT:-30s}
 }
 [[ "$PURGE_LOCK_TIMEOUT" =~ ^[1-9][0-9]*(ms|s)$ ]] || {
   echo "ABORT $DAY: invalid PURGE_LOCK_TIMEOUT" >&2
+  exit 2
+}
+[[ "$PURGE_LOCK_WINDOW_S" =~ ^[1-9][0-9]?$ ]] || {
+  echo "ABORT $DAY: invalid PURGE_LOCK_WINDOW_S" >&2
   exit 2
 }
 [[ "$PURGE_STATEMENT_TIMEOUT" =~ ^[1-9][0-9]*(ms|s|min|h)$ ]] || {
@@ -370,8 +377,10 @@ LEAF_LOOKUP="
   JOIN pg_catalog.pg_namespace ns ON ns.oid = child.relnamespace
   WHERE child.oid = $TARGET_OID;"
 
-# Keep the counted leaf immutable across both statements and across retries.
-# The separate statement timeout keeps the long count budget off the final DDL.
+# Keep the counted leaf immutable across all statements and across retries.
+# Each phase has its own statement timeout: the count may take minutes, the
+# search for a free moment some seconds, and the final DDL almost no time,
+# because it holds the parent exclusively.
 if ! "${PSQL[@]}" -v VERBOSITY=verbose \
   -c "BEGIN ISOLATION LEVEL READ COMMITTED" \
   -c "SET LOCAL statement_timeout='$PURGE_STATEMENT_TIMEOUT'" \
@@ -396,30 +405,44 @@ BEGIN
   RAISE NOTICE 'verified $DAY partition count: % rows', n;
 END
 \$\$;" \
-  -c "SET LOCAL statement_timeout='5s'" \
+  -c "SET LOCAL statement_timeout='$((PURGE_LOCK_WINDOW_S + 5))s'" \
   -c "SET LOCAL idle_in_transaction_session_timeout='2s'" \
+  -c "
+DO \$\$
+DECLARE
+  leaf text;
+  attempts int := 0;
+  give_up_at timestamptz := clock_timestamp() + interval '$PURGE_LOCK_WINDOW_S seconds';
+BEGIN
+  $LEAF_LOOKUP
+  LOOP
+    BEGIN
+      LOCK TABLE ONLY $RELATION IN ACCESS EXCLUSIVE MODE NOWAIT;
+      EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE NOWAIT', leaf);
+      EXIT;
+    EXCEPTION WHEN lock_not_available THEN
+      -- This subtransaction has rolled back both lock requests. The leaf
+      -- SHARE lock still protects the count, and the parent is free.
+      attempts := attempts + 1;
+      IF clock_timestamp() >= give_up_at THEN
+        RAISE NOTICE 'gave up on $DAY after % attempts', attempts;
+        RAISE;
+      END IF;
+      IF attempts = 1 THEN
+        RAISE NOTICE 'purge contention for $DAY, trying for $PURGE_LOCK_WINDOW_S s: %', SQLERRM;
+      END IF;
+      PERFORM pg_sleep(0.1 + random() * 0.4);
+    END;
+  END LOOP;
+END
+\$\$;" \
+  -c "SET LOCAL statement_timeout='5s'" \
   -c "
 DO \$\$
 DECLARE
   leaf text;
 BEGIN
   $LEAF_LOOKUP
-  FOR attempt IN 1..3 LOOP
-    BEGIN
-      LOCK TABLE ONLY $RELATION IN ACCESS EXCLUSIVE MODE NOWAIT;
-      EXECUTE format('LOCK TABLE ONLY %s IN ACCESS EXCLUSIVE MODE NOWAIT', leaf);
-      EXIT;
-    EXCEPTION WHEN lock_not_available THEN
-      IF attempt = 3 THEN
-        RAISE;
-      END IF;
-      -- This subtransaction has rolled back both lock requests. The leaf
-      -- SHARE lock still protects the count, and the parent is free.
-      RAISE NOTICE 'purge contention for $DAY (attempt % of 3): %', attempt, SQLERRM;
-      PERFORM pg_sleep(attempt * 0.5);
-    END;
-  END LOOP;
-
   IF NOT EXISTS (
     SELECT 1
     FROM pg_catalog.pg_partitioned_table partitioned
