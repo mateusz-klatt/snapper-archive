@@ -159,6 +159,10 @@ renewal. Use the archive root from [crontab.example.txt](crontab.example.txt).
 Polygon snapshot phases. Its final phase calls `polygon-publish-gitlink.sh` to
 publish the application's `data/polygon` pointer through a pull request.
 
+The data repository gets one commit per month, with a subject like `2026-12`, and
+each run amends it. A new month starts a new commit. So does the first run after
+somebody merged a pull request there, because that merge commit isn't a month.
+
 The standalone publisher uses the existing `SNAPPER_APP_ROOT`,
 `SNAPPER_ARCHIVE_ROOT` and `SNAPPER_GITLINK_REMOTES` configuration. It introduces
 no new required environment settings. The cron user must have GitHub CLI (`gh`)
