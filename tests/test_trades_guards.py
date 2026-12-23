@@ -36,6 +36,19 @@ class PurgeTimeoutTest(unittest.TestCase):
                 self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
+    def test_invalid_lock_windows_abort_before_archive_or_database_access(self):
+        for value in ("", "0", "100", "5s", "-1", "3; SELECT 1"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    ["bash", BIN / "purge-trades-day.sh", DAY],
+                    env={"PATH": os.defpath, "SNAPPER_ARCHIVE_ROOT": tmp, "PURGE_LOCK_WINDOW_S": value},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("invalid PURGE_LOCK_WINDOW_S", result.stderr)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
 class TradesGuardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -87,6 +100,7 @@ class TradesGuardTest(unittest.TestCase):
             "SNAPPER_ARCHIVE_ROOT": str(self.root), "SNAPPER_ENV_FILE": str(config),
             "SNAPPER_DB_HOST_FROM": "fixture", "SNAPPER_DB_HOST_TO": str(self.cluster),
             "ALLOW_PRODUCTION_TRADES_PURGE": "YES", "PURGE_LOCK_TIMEOUT": "150ms",
+            "PURGE_LOCK_WINDOW_S": "1",
         }
         self.sql(f"""
             DROP TABLE IF EXISTS trades CASCADE;
@@ -149,7 +163,8 @@ class TradesGuardTest(unittest.TestCase):
             blocked = self.script("purge")
             self.assertNotEqual(blocked.returncode, 0)
             self.assertIn("55P03", blocked.stderr)
-            self.assertEqual(blocked.stderr.count("purge contention"), 2)
+            self.assertEqual(blocked.stderr.count("purge contention"), 1)
+            self.assertRegex(blocked.stderr, f"gave up on {DAY} after ([3-9]|1[0-9]) attempts")
             self.assertNotIn("PURGED", blocked.stdout)
             self.assertEqual(self.sql(f"SELECT count(*) FROM {LEAF}"), "2")
         result = self.script("purge")
@@ -162,13 +177,28 @@ class TradesGuardTest(unittest.TestCase):
             purge.kill()
         purge.communicate(timeout=10)
 
+    def test_purge_outlasts_a_reader_of_the_parent(self):
+        exported = self.script("export")
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        with self.held_read("trades"):
+            purge = subprocess.Popen(["bash", BIN / "purge-trades-day.sh", DAY],
+                                     env={**self.env, "PURGE_LOCK_WINDOW_S": "20"},
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(self.stop_purge, purge)
+            time.sleep(4)
+            self.assertIsNone(purge.poll(), "purge gave up while the parent was in use")
+        stdout, stderr = purge.communicate(timeout=10)
+        self.assertEqual(purge.returncode, 0, stderr)
+        self.assertEqual(stderr.count("purge contention"), 1)
+        self.assertIn(f"PURGED {DAY} rows=2", stdout)
+
     def test_purge_releases_parent_while_retrying_a_direct_leaf_reader(self):
         exported = self.script("export")
         self.assertEqual(exported.returncode, 0, exported.stderr)
         app_name = "archive-purge-leaf-reader-test"
         with self.held_read(LEAF):
             purge = subprocess.Popen(["bash", BIN / "purge-trades-day.sh", DAY],
-                                     env={**self.env, "PGAPPNAME": app_name},
+                                     env={**self.env, "PGAPPNAME": app_name, "PURGE_LOCK_WINDOW_S": "10"},
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.addCleanup(self.stop_purge, purge)
             deadline = time.monotonic() + 5
